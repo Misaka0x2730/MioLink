@@ -32,6 +32,7 @@
 #include "hardware/uart.h"
 
 #include "platform.h"
+#include "platform_timing.h"
 
 #include "FreeRTOS.h"
 #include "task.h"
@@ -198,6 +199,15 @@ static bool serial_on_release_request(uart_bridge_ctx_t *ctx);
 static void serial_update_config(cdc_line_coding_t *line_coding);
 
 /**
+ * \brief Route host bytes queued in the target-serial CDC to their current sink.
+ *
+ * Both callers in \c target_serial_thread must pick the same sink, otherwise enabling the
+ * target-RTT proxy while a UART transfer is still draining would let the UART path steal CDC
+ * bytes that belong to the RTT down-channel.
+ */
+static void serial_process_usb_rx(void);
+
+/**
  * \brief Target-serial FreeRTOS task body: drives the UART bridge and reacts to line-state changes.
  *
  * \param[in] params Unused FreeRTOS parameter.
@@ -361,6 +371,18 @@ static void serial_update_config(cdc_line_coding_t *line_coding)
     uart_bridge_configure_uart(&s_serial_ctx, line_coding->bit_rate, data_bits, stop_bits, parity);
 }
 
+static void serial_process_usb_rx(void)
+{
+#if defined(ENABLE_RTT)
+    if (rtt_enabled) {
+        rtt_serial_receive_callback();
+        return;
+    }
+#endif
+
+    uart_bridge_tx_dma_send(&s_serial_ctx);
+}
+
 static void target_serial_thread(void *params)
 {
     (void)params;
@@ -397,15 +419,7 @@ static void target_serial_thread(void *params)
             }
 
             if ((notification_value & USB_CDC_NOTIF_USB_RX_AVAILABLE) && (s_serial_ctx.tx_ongoing == false)) {
-#if defined(ENABLE_RTT)
-                if (rtt_enabled) {
-                    rtt_serial_receive_callback();
-                } else {
-                    uart_bridge_tx_dma_send(&s_serial_ctx);
-                }
-#else
-                uart_bridge_tx_dma_send(&s_serial_ctx);
-#endif
+                serial_process_usb_rx();
             }
         }
 
@@ -415,8 +429,12 @@ static void target_serial_thread(void *params)
 
                 s_serial_ctx.tx_ongoing = false;
                 s_serial_ctx.tx_dma_finished = false;
+
+                if (tud_cdc_n_available(USB_CDC_TARGET_SERIAL) > 0) {
+                    serial_process_usb_rx();
+                }
             } else {
-                wait_time = pdMS_TO_TICKS(TARGET_SERIAL_UART_DMA_TX_CHECK_FINISHED_PERIOD_MS);
+                wait_time = PLATFORM_MS_TO_TICKS(TARGET_SERIAL_UART_DMA_TX_CHECK_FINISHED_PERIOD_MS);
             }
         }
 
