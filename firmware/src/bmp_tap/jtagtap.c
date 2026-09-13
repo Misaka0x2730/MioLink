@@ -48,18 +48,48 @@
 #define TARGET_JTAG_TICKS_FINAL(ticks)    ((ticks) - 2) /**< Encode \a ticks for sequences with a final TMS bit. */
 
 /**
- * \brief Maximum TMS tick count accepted by \ref jtagtap_tms_seq.
- *
- * Bounded by the width of the \c tms_states parameter (\c uint32_t), which holds the TMS bit
- * pattern packed LSB-first. Independent of the PIO FIFO word width even though both happen to
- * be 32 on RP2040.
- */
-#define JTAG_TMS_SEQ_MAX_TICKS (32U)
-
-/**
- * \brief Number of bits per byte used when packing \c tms_states into the PIO command buffer.
+ * \brief Number of bits per byte used when packing payload bytes into the PIO command buffer.
  */
 #define JTAG_BITS_PER_BYTE (8U)
+
+/**
+ * \brief Width of the \c tms_states pattern accepted by \ref jtagtap_tms_seq.
+ *
+ * Bounded by the type of the parameter (\c uint32_t), which holds the TMS bit pattern packed
+ * LSB-first. Ticks past this count shift out as zeros, as in the generic Black Magic
+ * implementation.
+ */
+#define JTAG_TMS_SEQ_PATTERN_BITS (32U)
+
+/**
+ * \brief Bytes of every PIO command consumed by its header (tick count, initial and final level).
+ */
+#define JTAG_PIO_CMD_HEADER_BYTES (3U)
+
+/**
+ * \brief Payload bytes that fit into one PIO command after the header.
+ */
+#define JTAG_PIO_CMD_DATA_BYTES (TAP_PIO_DMA_BUF_SIZE - JTAG_PIO_CMD_HEADER_BYTES)
+
+/**
+ * \brief Maximum number of ticks issued by a single PIO command.
+ *
+ * Longer sequences are split into several commands. The split is byte-aligned, so payload bytes
+ * never straddle two commands and only the last command can carry a partial byte.
+ */
+#define JTAG_MAX_TICKS_PER_CMD (JTAG_PIO_CMD_DATA_BYTES * JTAG_BITS_PER_BYTE)
+
+/**
+ * \brief Payload bytes needed to carry \a ticks TMS/TDI bits.
+ *
+ * \param[in] ticks Tick count.
+ * \return Byte count, rounded up to whole bytes.
+ */
+#define JTAG_TICKS_TO_BYTES(ticks) (((ticks) + JTAG_BITS_PER_BYTE - 1U) / JTAG_BITS_PER_BYTE)
+
+/* The PIO program loads its tick count with "out x, 8", so the encoded count must fit one byte. */
+_Static_assert(TARGET_JTAG_TICKS_NO_FINAL(JTAG_MAX_TICKS_PER_CMD) <= UINT8_MAX,
+    "JTAG tick count per PIO command must fit the 8-bit command field");
 
 /**********************************************************************************************************************
  * Private Types
@@ -100,18 +130,38 @@ static void jtagtap_reset(void);
 /**
  * \brief Shift \a ticks bits of \a tms_states out on TMS to drive the TAP state machine.
  *
+ * Any tick count is accepted: the sequence is split into \ref JTAG_MAX_TICKS_PER_CMD sized PIO
+ * commands, and ticks past \ref JTAG_TMS_SEQ_PATTERN_BITS shift out as zeros.
+ *
  * \param[in] tms_states Packed TMS bit pattern (LSB first).
- * \param[in] ticks      Number of bits to shift.
+ * \param[in] ticks      Number of bits to shift; 0 does nothing.
  */
 static void jtagtap_tms_seq(uint32_t tms_states, size_t ticks);
 
 /**
+ * \brief Issue one TDI/TDO PIO command shifting at most \ref JTAG_MAX_TICKS_PER_CMD bits.
+ *
+ * The state machine must already be enabled by the caller, which is also responsible for splitting
+ * longer sequences and for asserting \a final_tms on the last command only.
+ *
+ * \param[out] data_out  Destination for the sampled TDO bits; \c NULL discards them.
+ * \param[in]  final_tms If \c true, assert TMS on the last tick of this command.
+ * \param[in]  data_in   Source TDI bits (LSB-first byte stream); \c NULL shifts zeros out.
+ * \param[in]  ticks     Number of bits to shift; must be non-zero and at most
+ *                       \ref JTAG_MAX_TICKS_PER_CMD.
+ */
+static void jtagtap_tdi_tdo_cmd(uint8_t *data_out, bool final_tms, const uint8_t *data_in, size_t ticks);
+
+/**
  * \brief Bidirectional TDI/TDO shift of \a clock_cycles bits with optional final TMS=1.
  *
- * \param[out] data_out      Destination for shifted-in TDO bits.
+ * Any bit count is accepted; the shift is split into byte-aligned PIO commands and only the last
+ * one carries \a final_tms.
+ *
+ * \param[out] data_out      Destination for shifted-in TDO bits; \c NULL discards them.
  * \param[in]  final_tms     If \c true, assert TMS on the last tick to exit Shift state.
- * \param[in]  data_in       Source TDI bits (LSB-first byte stream).
- * \param[in]  clock_cycles  Number of bits to shift.
+ * \param[in]  data_in       Source TDI bits (LSB-first byte stream); \c NULL shifts zeros out.
+ * \param[in]  clock_cycles  Number of bits to shift; 0 does nothing.
  */
 static void jtagtap_tdi_tdo_seq(uint8_t *data_out, bool final_tms, const uint8_t *data_in, size_t clock_cycles);
 
@@ -119,8 +169,8 @@ static void jtagtap_tdi_tdo_seq(uint8_t *data_out, bool final_tms, const uint8_t
  * \brief Like \c jtagtap_tdi_tdo_seq but discards the TDO data.
  *
  * \param[in] final_tms     If \c true, assert TMS on the last tick.
- * \param[in] data_in       Source TDI bits.
- * \param[in] clock_cycles  Number of bits to shift.
+ * \param[in] data_in       Source TDI bits; \c NULL shifts zeros out.
+ * \param[in] clock_cycles  Number of bits to shift; 0 does nothing.
  */
 static void jtagtap_tdi_seq(bool final_tms, const uint8_t *data_in, size_t clock_cycles);
 
@@ -136,9 +186,12 @@ static bool jtagtap_next(bool tms, bool tdi);
 /**
  * \brief Run \a clock_cycles idle clocks with fixed TMS / TDI.
  *
+ * Any clock count is accepted; runs longer than \ref JTAG_MAX_TICKS_PER_CMD are split into
+ * several PIO commands.
+ *
  * \param[in] tms          TMS level held for the run.
  * \param[in] tdi          TDI level held for the run.
- * \param[in] clock_cycles Number of clocks to run.
+ * \param[in] clock_cycles Number of clocks to run; 0 does nothing.
  */
 static void jtagtap_cycle(bool tms, bool tdi, size_t clock_cycles);
 
@@ -291,157 +344,160 @@ static bool jtagtap_next(const bool tms, const bool tdi)
 
 static void jtagtap_tms_seq(const uint32_t tms_states, const size_t ticks)
 {
-    assert((ticks > 0) && (ticks <= JTAG_TMS_SEQ_MAX_TICKS));
-
-    uint8_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
-    uint8_t data_amount = 0;
+    if (ticks == 0) {
+        return;
+    }
 
     pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, true);
 
-    pio_buffer[data_amount++] = TARGET_JTAG_TICKS_NO_FINAL(ticks);
-    pio_buffer[data_amount++] = TARGET_JTAG_SET_INITIAL_1;
-    pio_buffer[data_amount++] = TARGET_JTAG_SET_FINAL_NO;
+    size_t issued_ticks = 0;
 
-    size_t data_bytes = ticks / JTAG_BITS_PER_BYTE;
-    if (ticks % JTAG_BITS_PER_BYTE) {
-        data_bytes++;
+    while (issued_ticks < ticks) {
+        const size_t remaining_ticks = ticks - issued_ticks;
+        const size_t cmd_ticks =
+            ((remaining_ticks > JTAG_MAX_TICKS_PER_CMD) ? (size_t)JTAG_MAX_TICKS_PER_CMD : remaining_ticks);
+        const size_t data_bytes = JTAG_TICKS_TO_BYTES(cmd_ticks);
+
+        uint8_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
+        uint8_t data_amount = 0;
+
+        pio_buffer[data_amount++] = TARGET_JTAG_TICKS_NO_FINAL(cmd_ticks);
+        pio_buffer[data_amount++] = TARGET_JTAG_SET_INITIAL_1;
+        pio_buffer[data_amount++] = TARGET_JTAG_SET_FINAL_NO;
+
+        /* Only the last command can be a partial byte, so issued_ticks is byte-aligned here. */
+        for (size_t i = 0; (i < data_bytes); i++) {
+            const size_t bit_offset = issued_ticks + (i * JTAG_BITS_PER_BYTE);
+            pio_buffer[data_amount++] =
+                ((bit_offset < JTAG_TMS_SEQ_PATTERN_BITS) ? ((tms_states >> bit_offset) & 0xFF) : 0);
+        }
+
+        tap_pio_dma_send_recv_uint8(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, pio_buffer, NULL, data_amount, data_bytes);
+        tap_pio_wait_for_tx_stall(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ);
+
+        pio_sm_clear_fifos(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ);
+
+        issued_ticks += cmd_ticks;
     }
 
-    for (uint8_t i = 0; (i < data_bytes); i++) {
-        pio_buffer[data_amount++] = ((tms_states >> (JTAG_BITS_PER_BYTE * i)) & 0xFF);
-    }
-
-    tap_pio_dma_send_recv_uint8(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, pio_buffer, NULL, data_amount, data_bytes);
-    tap_pio_wait_for_tx_stall(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ);
-
-    pio_sm_clear_fifos(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ);
     pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, false);
 }
 
-static void jtagtap_tdi_tdo_seq(
-    uint8_t *const data_out, const bool final_tms, const uint8_t *const data_in, size_t clock_cycles)
+static void jtagtap_tdi_tdo_cmd(
+    uint8_t *const data_out, const bool final_tms, const uint8_t *const data_in, const size_t ticks)
 {
+    if ((ticks == 0) || (ticks > JTAG_MAX_TICKS_PER_CMD)) {
+        return;
+    }
+
     uint8_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
     uint8_t data_amount = 0;
+    const size_t data_bytes = JTAG_TICKS_TO_BYTES(ticks);
 
+    /* The final-TMS encoding spends one tick on the loop and one on the final clock, so a
+     * single-tick command carries the requested TMS level as the initial level instead. */
+    if (ticks == 1) {
+        pio_buffer[data_amount++] = TARGET_JTAG_TICKS_NO_FINAL(1);
+        pio_buffer[data_amount++] = (final_tms ? TARGET_JTAG_SET_INITIAL_1 : TARGET_JTAG_SET_INITIAL_0);
+        pio_buffer[data_amount++] = TARGET_JTAG_SET_FINAL_NO;
+    } else {
+        pio_buffer[data_amount++] = TARGET_JTAG_TICKS_FINAL(ticks);
+        pio_buffer[data_amount++] = TARGET_JTAG_SET_INITIAL_0;
+        pio_buffer[data_amount++] = (final_tms ? TARGET_JTAG_SET_FINAL_1 : TARGET_JTAG_SET_FINAL_0);
+    }
+
+    if (data_in != NULL) {
+        memcpy(&(pio_buffer[data_amount]), data_in, data_bytes);
+    }
+
+    data_amount += data_bytes;
+
+    size_t data_out_cnt = tap_pio_dma_send_recv_uint8(
+        TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pio_buffer, data_out, data_amount, data_bytes);
+
+    /* tap_pio_dma_send_recv_uint8 keeps draining the RX FIFO while the TX DMA is busy and
+     * may return more reads than data_bytes; surplus bytes are discarded but counted. Clamp
+     * to data_bytes so the final-byte shift below does not index past data_out. */
+    if (data_out_cnt > data_bytes) {
+        data_out_cnt = data_bytes;
+    }
+
+    if ((data_out != NULL) && (data_out_cnt > 0) && ((ticks % JTAG_BITS_PER_BYTE) != 0)) {
+        data_out[data_out_cnt - 1] >>= (JTAG_BITS_PER_BYTE - (ticks % JTAG_BITS_PER_BYTE));
+    }
+
+    tap_pio_wait_for_tx_stall(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
+
+    pio_sm_clear_fifos(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
+}
+
+static void jtagtap_tdi_tdo_seq(
+    uint8_t *const data_out, const bool final_tms, const uint8_t *const data_in, const size_t clock_cycles)
+{
     if (clock_cycles == 0) {
         return;
     }
 
     pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, true);
 
-    if (clock_cycles == 1) {
-        pio_buffer[data_amount++] = TARGET_JTAG_TICKS_NO_FINAL(1);
-        pio_buffer[data_amount++] = (final_tms ? TARGET_JTAG_SET_INITIAL_1 : TARGET_JTAG_SET_INITIAL_0);
-        pio_buffer[data_amount++] = TARGET_JTAG_SET_FINAL_NO;
-        pio_buffer[data_amount++] = data_in[0];
+    size_t issued_ticks = 0;
 
-        tap_pio_dma_send_recv_uint8(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pio_buffer, data_out, data_amount, 1);
-        data_out[0] >>= (JTAG_BITS_PER_BYTE - 1);
-    } else {
-        pio_buffer[data_amount++] = TARGET_JTAG_TICKS_FINAL(clock_cycles);
-        pio_buffer[data_amount++] = TARGET_JTAG_SET_INITIAL_0;
-        pio_buffer[data_amount++] = (final_tms ? TARGET_JTAG_SET_FINAL_1 : TARGET_JTAG_SET_FINAL_0);
+    while (issued_ticks < clock_cycles) {
+        const size_t remaining_ticks = clock_cycles - issued_ticks;
+        const size_t cmd_ticks =
+            ((remaining_ticks > JTAG_MAX_TICKS_PER_CMD) ? (size_t)JTAG_MAX_TICKS_PER_CMD : remaining_ticks);
+        /* Commands are byte-aligned, so issued_ticks / 8 is the payload offset of this command. */
+        const size_t byte_offset = (issued_ticks / JTAG_BITS_PER_BYTE);
 
-        size_t data_bytes = clock_cycles / JTAG_BITS_PER_BYTE;
-        if (clock_cycles % JTAG_BITS_PER_BYTE) {
-            data_bytes++;
-        }
+        jtagtap_tdi_tdo_cmd(((data_out != NULL) ? &(data_out[byte_offset]) : NULL),
+            (final_tms && (cmd_ticks == remaining_ticks)), ((data_in != NULL) ? &(data_in[byte_offset]) : NULL),
+            cmd_ticks);
 
-        assert((data_amount + data_bytes) <= TAP_PIO_DMA_BUF_SIZE);
-        memcpy(&(pio_buffer[data_amount]), data_in, data_bytes);
-
-        data_amount += data_bytes;
-
-        size_t data_out_cnt = tap_pio_dma_send_recv_uint8(
-            TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pio_buffer, data_out, data_amount, data_bytes);
-
-        /* tap_pio_dma_send_recv_uint8 keeps draining the RX FIFO while the TX DMA is busy and
-         * may return more reads than data_bytes; surplus bytes are discarded but counted. Clamp
-         * to data_bytes so the final-byte shift below does not index past data_out. */
-        if (data_out_cnt > data_bytes) {
-            data_out_cnt = data_bytes;
-        }
-
-        if ((data_out_cnt > 0) && ((clock_cycles % JTAG_BITS_PER_BYTE) != 0)) {
-            data_out[data_out_cnt - 1] >>= (JTAG_BITS_PER_BYTE - (clock_cycles % JTAG_BITS_PER_BYTE));
-        }
+        issued_ticks += cmd_ticks;
     }
 
-    tap_pio_wait_for_tx_stall(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
-
-    pio_sm_clear_fifos(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
     pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, false);
 }
 
 static void jtagtap_tdi_seq(const bool final_tms, const uint8_t *const data_in, const size_t clock_cycles)
 {
-    uint8_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
-    uint8_t data_amount = 0;
+    jtagtap_tdi_tdo_seq(NULL, final_tms, data_in, clock_cycles);
+}
 
+static void jtagtap_cycle(const bool tms, const bool tdi, const size_t clock_cycles)
+{
     if (clock_cycles == 0) {
         return;
     }
 
     pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, true);
 
-    if (clock_cycles == 1) {
-        pio_buffer[data_amount++] = TARGET_JTAG_TICKS_NO_FINAL(1);
-        pio_buffer[data_amount++] = (final_tms ? TARGET_JTAG_SET_INITIAL_1 : TARGET_JTAG_SET_INITIAL_0);
+    size_t remaining_ticks = clock_cycles;
+
+    while (remaining_ticks > 0) {
+        const size_t cmd_ticks =
+            ((remaining_ticks > JTAG_MAX_TICKS_PER_CMD) ? (size_t)JTAG_MAX_TICKS_PER_CMD : remaining_ticks);
+        const size_t data_bytes = JTAG_TICKS_TO_BYTES(cmd_ticks);
+
+        uint8_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
+        uint8_t data_amount = 0;
+
+        pio_buffer[data_amount++] = TARGET_JTAG_TICKS_NO_FINAL(cmd_ticks);
+        pio_buffer[data_amount++] = (tms ? TARGET_JTAG_SET_INITIAL_1 : TARGET_JTAG_SET_INITIAL_0);
         pio_buffer[data_amount++] = TARGET_JTAG_SET_FINAL_NO;
-        pio_buffer[data_amount++] = data_in[0];
 
-        tap_pio_dma_send_recv_uint8(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pio_buffer, NULL, data_amount, 1);
-    } else {
-        pio_buffer[data_amount++] = TARGET_JTAG_TICKS_FINAL(clock_cycles);
-        pio_buffer[data_amount++] = TARGET_JTAG_SET_INITIAL_0;
-        pio_buffer[data_amount++] = (final_tms ? TARGET_JTAG_SET_FINAL_1 : TARGET_JTAG_SET_FINAL_0);
-
-        size_t data_bytes = clock_cycles / JTAG_BITS_PER_BYTE;
-        if (clock_cycles % JTAG_BITS_PER_BYTE) {
-            data_bytes++;
-        }
-
-        assert((data_amount + data_bytes) <= TAP_PIO_DMA_BUF_SIZE);
-        memcpy(&(pio_buffer[data_amount]), data_in, data_bytes);
+        memset(&(pio_buffer[data_amount]), (tdi ? 0xFF : 0), data_bytes);
 
         data_amount += data_bytes;
 
         tap_pio_dma_send_recv_uint8(
             TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pio_buffer, NULL, data_amount, data_bytes);
+        tap_pio_wait_for_tx_stall(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
+
+        pio_sm_clear_fifos(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
+
+        remaining_ticks -= cmd_ticks;
     }
 
-    tap_pio_wait_for_tx_stall(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
-
-    pio_sm_clear_fifos(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
-    pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, false);
-}
-
-static void jtagtap_cycle(const bool tms, const bool tdi, const size_t clock_cycles)
-{
-    uint8_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
-    uint8_t data_amount = 0;
-
-    pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, true);
-
-    pio_buffer[data_amount++] = TARGET_JTAG_TICKS_NO_FINAL(clock_cycles);
-    pio_buffer[data_amount++] = (tms ? TARGET_JTAG_SET_INITIAL_1 : TARGET_JTAG_SET_INITIAL_0);
-    pio_buffer[data_amount++] = TARGET_JTAG_SET_FINAL_NO;
-
-    size_t data_bytes = clock_cycles / JTAG_BITS_PER_BYTE;
-    if (clock_cycles % JTAG_BITS_PER_BYTE) {
-        data_bytes++;
-    }
-
-    assert((data_amount + data_bytes) <= TAP_PIO_DMA_BUF_SIZE);
-    memset(&(pio_buffer[data_amount]), (tdi ? 0xFF : 0), data_bytes);
-
-    data_amount += data_bytes;
-
-    tap_pio_dma_send_recv_uint8(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pio_buffer, NULL, data_amount, data_bytes);
-
-    tap_pio_wait_for_tx_stall(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
-
-    pio_sm_clear_fifos(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
     pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, false);
 }

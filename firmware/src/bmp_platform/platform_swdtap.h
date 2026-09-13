@@ -33,8 +33,12 @@
 /**
  * \brief Output a multi-word SWD bit sequence on the SWD PIO state machine.
  *
+ * Any length is accepted; sequences longer than one PIO command are split on word boundaries,
+ * which leaves SWCLK low between commands while SWDIO holds its last driven level.
+ *
  * \param[in] tms_states   Words of line data; total valid bits equals \a clock_cycles (see \c swdptap.c).
- * \param[in] clock_cycles Total number of SWD bits to shift out.
+ *                         \c NULL is ignored.
+ * \param[in] clock_cycles Total number of SWD bits to shift out; 0 does nothing.
  */
 void swdptap_seq_out_buffer(const uint32_t *tms_states, const size_t clock_cycles);
 

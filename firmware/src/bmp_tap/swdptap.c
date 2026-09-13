@@ -95,6 +95,32 @@
     ((uint8_t)(((fifo_word) >> (SWD_DATA_BITS - SWD_ACK_BITS)) & ((1U << SWD_ACK_BITS) - 1U)))
 
 /**
+ * \brief Words of a SWD PIO command consumed by its header (program origin and tick count).
+ */
+#define SWD_PIO_CMD_HEADER_WORDS (2U)
+
+/**
+ * \brief Payload words that fit into one SWD PIO command after the header.
+ */
+#define SWD_PIO_CMD_DATA_WORDS (TAP_PIO_DMA_BUF_SIZE - SWD_PIO_CMD_HEADER_WORDS)
+
+/**
+ * \brief Maximum number of bits shifted out by a single \ref swdptap_seq_out_buffer PIO command.
+ *
+ * Longer sequences are split into several commands. The split is word-aligned, so payload words
+ * never straddle two commands.
+ */
+#define SWD_SEQ_OUT_BUFFER_MAX_CYCLES (SWD_PIO_CMD_DATA_WORDS * TAP_PIO_MAX_TICKS_PER_TRANSFER)
+
+/**
+ * \brief Payload words needed to carry \a cycles SWD bits.
+ *
+ * \param[in] cycles Bit count.
+ * \return Word count, rounded up to whole words.
+ */
+#define SWD_CYCLES_TO_WORDS(cycles) (((cycles) + TAP_PIO_MAX_TICKS_PER_TRANSFER - 1U) / TAP_PIO_MAX_TICKS_PER_TRANSFER)
+
+/**
  * \brief Encode the expected SWD ACK as the 32-bit comparator the \c swd_adiv5_check_ack PIO
  *        program loads into its Y register.
  *
@@ -222,8 +248,8 @@ static uint8_t swdtap_prepare_pio_seq(
 /**
  * \brief SWD bare seq-in helper (no parity) — wired into \c swd_proc.seq_in.
  *
- * \param[in] clock_cycles Number of bits to shift in (≤ 32).
- * \return Received value.
+ * \param[in] clock_cycles Number of bits to shift in; must be in 1..\ref TAP_PIO_MAX_TICKS_PER_TRANSFER.
+ * \return Received value, or 0 when \a clock_cycles is out of range.
  */
 static uint32_t swdptap_seq_in(size_t clock_cycles);
 
@@ -231,8 +257,8 @@ static uint32_t swdptap_seq_in(size_t clock_cycles);
  * \brief SWD seq-in with parity check — wired into \c swd_proc.seq_in_parity.
  *
  * \param[out] ret          Receives the value.
- * \param[in]  clock_cycles Number of bits to shift in (≤ 32).
- * \return \c true if parity matched; \c false otherwise.
+ * \param[in]  clock_cycles Number of bits to shift in; must be in 1..\ref TAP_PIO_MAX_TICKS_PER_TRANSFER.
+ * \return \c true if parity matched; \c false on a parity mismatch or an out-of-range request.
  */
 static bool swdptap_seq_in_parity(uint32_t *ret, size_t clock_cycles);
 
@@ -240,7 +266,7 @@ static bool swdptap_seq_in_parity(uint32_t *ret, size_t clock_cycles);
  * \brief SWD seq-out helper (no parity) — wired into \c swd_proc.seq_out.
  *
  * \param[in] tms_states   Value to shift out (≤ 32 bits).
- * \param[in] clock_cycles Number of bits to shift.
+ * \param[in] clock_cycles Number of bits to shift; out-of-range requests are ignored.
  */
 static void swdptap_seq_out(uint32_t tms_states, size_t clock_cycles);
 
@@ -248,7 +274,7 @@ static void swdptap_seq_out(uint32_t tms_states, size_t clock_cycles);
  * \brief SWD seq-out with parity — wired into \c swd_proc.seq_out_parity.
  *
  * \param[in] tms_states   Value to shift out.
- * \param[in] clock_cycles Number of bits to shift.
+ * \param[in] clock_cycles Number of bits to shift; out-of-range requests are ignored.
  */
 static void swdptap_seq_out_parity(uint32_t tms_states, size_t clock_cycles);
 
@@ -362,7 +388,9 @@ static uint8_t swdtap_prepare_pio_seq(
 
 static uint32_t swdptap_seq_in(const size_t clock_cycles)
 {
-    assert((clock_cycles > 0) && (clock_cycles <= TAP_PIO_MAX_TICKS_PER_TRANSFER));
+    if ((clock_cycles == 0) || (clock_cycles > TAP_PIO_MAX_TICKS_PER_TRANSFER)) {
+        return 0;
+    }
 
     uint32_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
     const uint8_t data_amount = swdtap_prepare_pio_seq(pio_buffer, clock_cycles, 0, true, false);
@@ -379,8 +407,14 @@ static uint32_t swdptap_seq_in(const size_t clock_cycles)
 
 static bool swdptap_seq_in_parity(uint32_t *ret, const size_t clock_cycles)
 {
-    assert(ret != NULL);
-    assert((clock_cycles > 0) && (clock_cycles <= TAP_PIO_MAX_TICKS_PER_TRANSFER));
+    if (ret == NULL) {
+        return false;
+    }
+
+    if ((clock_cycles == 0) || (clock_cycles > TAP_PIO_MAX_TICKS_PER_TRANSFER)) {
+        *ret = 0;
+        return false;
+    }
 
     uint32_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
     const uint8_t data_amount = swdtap_prepare_pio_seq(pio_buffer, clock_cycles, 0, true, true);
@@ -411,7 +445,9 @@ static bool swdptap_seq_in_parity(uint32_t *ret, const size_t clock_cycles)
 
 static void swdptap_seq_out(const uint32_t tms_states, const size_t clock_cycles)
 {
-    assert((clock_cycles > 0) && (clock_cycles <= TAP_PIO_MAX_TICKS_PER_TRANSFER));
+    if ((clock_cycles == 0) || (clock_cycles > TAP_PIO_MAX_TICKS_PER_TRANSFER)) {
+        return;
+    }
 
     uint32_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
     const uint8_t data_amount = swdtap_prepare_pio_seq(pio_buffer, clock_cycles, tms_states, false, false);
@@ -424,7 +460,9 @@ static void swdptap_seq_out(const uint32_t tms_states, const size_t clock_cycles
 
 static void swdptap_seq_out_parity(const uint32_t tms_states, const size_t clock_cycles)
 {
-    assert((clock_cycles > 0) && (clock_cycles <= TAP_PIO_MAX_TICKS_PER_TRANSFER));
+    if ((clock_cycles == 0) || (clock_cycles > TAP_PIO_MAX_TICKS_PER_TRANSFER)) {
+        return;
+    }
 
     uint32_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
     const uint8_t data_amount = swdtap_prepare_pio_seq(pio_buffer, clock_cycles, tms_states, false, true);
@@ -582,40 +620,49 @@ void swdptap_init(void)
     swd_proc.seq_out_parity = swdptap_seq_out_parity;
 }
 
-void swdptap_seq_out_buffer(const uint32_t *tms_states, const size_t clock_cycles)
+void swdptap_seq_out_buffer(const uint32_t *const tms_states, const size_t clock_cycles)
 {
-    assert(tms_states != NULL);
-    assert(clock_cycles > 0);
-
-    uint32_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
-    uint8_t data_amount = 0;
-
-    uint32_t data_count = clock_cycles / TAP_PIO_MAX_TICKS_PER_TRANSFER;
-    if ((clock_cycles % TAP_PIO_MAX_TICKS_PER_TRANSFER) != 0) {
-        data_count++;
+    if ((tms_states == NULL) || (clock_cycles == 0)) {
+        return;
     }
 
     const swd_board_program_t *p_board_programs = swdtap_get_board_programs();
     assert(p_board_programs != NULL);
 
-    if (tms_dir == SWDIO_STATUS_FLOAT) {
-        pio_buffer[data_amount++] = (uint32_t)(p_board_programs->swd_seq_out_turnaround->origin);
-        tms_dir = SWDIO_STATUS_DRIVE;
-    } else {
-        pio_buffer[data_amount++] = (uint32_t)(p_board_programs->swd_seq_out->origin);
+    size_t issued_cycles = 0;
+
+    while (issued_cycles < clock_cycles) {
+        const size_t remaining_cycles = clock_cycles - issued_cycles;
+        const size_t cmd_cycles =
+            ((remaining_cycles > SWD_SEQ_OUT_BUFFER_MAX_CYCLES) ? (size_t)SWD_SEQ_OUT_BUFFER_MAX_CYCLES :
+                                                                  remaining_cycles);
+        const size_t data_count = SWD_CYCLES_TO_WORDS(cmd_cycles);
+
+        uint32_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
+        uint8_t data_amount = 0;
+
+        if (tms_dir == SWDIO_STATUS_FLOAT) {
+            pio_buffer[data_amount++] = (uint32_t)(p_board_programs->swd_seq_out_turnaround->origin);
+            tms_dir = SWDIO_STATUS_DRIVE;
+        } else {
+            pio_buffer[data_amount++] = (uint32_t)(p_board_programs->swd_seq_out->origin);
+        }
+
+        pio_buffer[data_amount++] = cmd_cycles - 1;
+
+        /* Commands are word-aligned, so issued_cycles / 32 is this command's payload offset. */
+        memcpy(&(pio_buffer[data_amount]), &(tms_states[issued_cycles / TAP_PIO_MAX_TICKS_PER_TRANSFER]),
+            data_count * sizeof(pio_buffer[0]));
+
+        data_amount += data_count;
+
+        tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount);
+        tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+
+        pio_sm_clear_fifos(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+
+        issued_cycles += cmd_cycles;
     }
-
-    pio_buffer[data_amount++] = clock_cycles - 1;
-
-    assert((data_amount + data_count) <= TAP_PIO_DMA_BUF_SIZE);
-    memcpy(&(pio_buffer[data_amount]), tms_states, data_count * sizeof(pio_buffer[0]));
-
-    data_amount += data_count;
-
-    tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount);
-    tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
-
-    pio_sm_clear_fifos(TAP_PIO_SWD, TAP_PIO_SM_SWD);
 }
 
 uint8_t swdtap_adiv5_write_no_check(const uint8_t request, const uint32_t data)
