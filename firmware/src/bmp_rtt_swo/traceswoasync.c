@@ -40,6 +40,7 @@
 
 #include "uart_bridge.h"
 #include "usb_cdc.h"
+#include "target_serial.h"
 #include "swo.h"
 #include "gdb_packet.h"
 
@@ -181,8 +182,8 @@ static uart_bridge_binding_t s_trace_bindings[TRACE_BINDING_COUNT] = {
             .uart = TRACESWO_UART,
             .pins =
                 {
-                    [UART_BRIDGE_BINDING_PIN_TX] = {-1, GPIO_FUNC_UART},
-                    [UART_BRIDGE_BINDING_PIN_RX] = {-1, GPIO_FUNC_SIO},
+                    [UART_BRIDGE_BINDING_PIN_TX] = {-1, GPIO_FUNC_SIO},
+                    [UART_BRIDGE_BINDING_PIN_RX] = {-1, GPIO_FUNC_UART},
                 },
         },
 };
@@ -312,6 +313,21 @@ static void traceswo_thread(void *params)
 
 void swo_init(swo_coding_e swo_mode, uint32_t baudrate, uint32_t itm_stream_bitmask)
 {
+    /* TDI/TDO ownership policy: JTAG needs both pins to scan at all, so it wins and SWO refuses
+     * rather than reconfiguring TDO underneath a running scan. Against the target-serial UART the
+     * refusal is symmetric with "monitor uart_on_tdi_tdo", which already declines while SWO runs;
+     * previously this path silently evicted that UART instead. Checked before swo_deinit so a
+     * rejected request leaves a running SWO session untouched. */
+    if (target_serial_tap_holds_tdi_tdo()) {
+        gdb_out("TDI and TDO are in use by JTAG; switch to SWD before enabling TRACESWO!\n");
+        return;
+    }
+
+    if (target_serial_uart_on_tdi_tdo_is_used()) {
+        gdb_out("You should disable UART on TDI and TDO before activating TRACESWO!\n");
+        return;
+    }
+
     /* swo_deinit invokes uart_bridge_deinit_uart / uart_bridge_release, both of
      * which take the bridge mutex; that cannot happen inside portENTER_CRITICAL,
      * so the deinit runs at task priority. */
@@ -323,17 +339,16 @@ void swo_init(swo_coding_e swo_mode, uint32_t baudrate, uint32_t itm_stream_bitm
 
     assert(swo_mode == swo_nrz_uart);
 
-    swo_current_mode = swo_mode;
-
-    /* Claim the UART.  FORCE cooperatively evicts \c target_serial when it currently
-     * holds \c TRACESWO_UART (SWO has priority).  The bridge applies the matching
-     * binding's GPIO functions and installs the shared UART-IRQ handler atomically
-     * with the ownership update, so no separate \c gpio_set_function / \c irq_*
-     * sequence is required here. */
+    /* Claim the UART before publishing swo_current_mode: the mode is what other modules test to
+     * detect an active SWO session, so it must not be visible while the claim can still fail.
+     * FORCE still cooperatively evicts a stale target-serial binding on the same UART — the
+     * conflict checks above have already ruled out an intentional one. */
     if (uart_bridge_try_claim(&s_trace_ctx, TRACESWO_UART, UART_BRIDGE_CLAIM_FORCE) == false) {
-        swo_current_mode = swo_none;
+        gdb_out("Failed to claim the SWO UART\n");
         return;
     }
+
+    swo_current_mode = swo_mode;
 
     traceswo_decoding = itm_stream_bitmask != 0;
     traceswo_setmask(itm_stream_bitmask);
@@ -350,6 +365,10 @@ void swo_deinit(bool deallocate)
     if (swo_current_mode != swo_none) {
         uart_bridge_deinit_uart(&s_trace_ctx);
         uart_bridge_release(&s_trace_ctx);
+
+        /* The UART is free again; wake target serial so a UART-on-TDI/TDO setting that was
+         * waiting for it rebinds now instead of on the next USB event. */
+        target_serial_request_rebind();
     }
 
     swo_current_mode = swo_none;
@@ -357,16 +376,16 @@ void swo_deinit(bool deallocate)
 
 void traceswo_task_init(void)
 {
-    /* Materialise the board-specific pin numbers into the binding before the bridge
-     * task can call \ref uart_bridge_try_claim.  \ref UART_BRIDGE_BINDING_PIN_TX
-     * (tdo) is the UART RX line; \ref UART_BRIDGE_BINDING_PIN_RX (tdi) returns to SIO
-     * so the line stops driving when SWO takes over \c uart0 from a prior
-     * target-serial TDI/TDO session. */
+    /* Materialise the board-specific pin numbers into the binding before the bridge task can call
+     * \ref uart_bridge_try_claim.  Slots go by UART direction: SWO arrives on tdo, which carries
+     * the UART RX function of its GPIO, so it takes \ref UART_BRIDGE_BINDING_PIN_RX and gets the
+     * bridge's receive pull-up.  tdi takes the TX slot only to be forced back to \c SIO, so the
+     * pin stops driving when SWO takes over \c uart0 from a prior target-serial TDI/TDO session. */
     const platform_target_pins_t *const target_pins = platform_get_target_pins();
     assert(target_pins != NULL);
 
-    s_trace_bindings[TRACE_BINDING_IDX_SWO].pins[UART_BRIDGE_BINDING_PIN_TX].gpio = (int)target_pins->tdo;
-    s_trace_bindings[TRACE_BINDING_IDX_SWO].pins[UART_BRIDGE_BINDING_PIN_RX].gpio = (int)target_pins->tdi;
+    s_trace_bindings[TRACE_BINDING_IDX_SWO].pins[UART_BRIDGE_BINDING_PIN_RX].gpio = (int)target_pins->tdo;
+    s_trace_bindings[TRACE_BINDING_IDX_SWO].pins[UART_BRIDGE_BINDING_PIN_TX].gpio = (int)target_pins->tdi;
 
 #if configUSE_CORE_AFFINITY
     const BaseType_t result = xTaskCreateAffinitySet(traceswo_thread, "target_trace", TRACESWO_TASK_STACK_SIZE, NULL,

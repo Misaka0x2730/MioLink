@@ -40,6 +40,7 @@
 
 #include "tusb.h"
 
+#include "platform_timing.h"
 #include "usb.h"
 #include "usb_cdc.h"
 #include "target_serial.h"
@@ -216,12 +217,17 @@ uint32_t rtt_write(const uint32_t channel, const char *buf, uint32_t len)
         (gdb_serial_get_dtr() == USB_CDC_DTR_ASSERTED) && (target_serial_get_dtr() == USB_CDC_DTR_ASSERTED)) {
         for (uint32_t pos = 0; pos < len; pos += RTT_IF_USB_PACKET_SIZE) {
             uint32_t plen = MIN(RTT_IF_USB_PACKET_SIZE, len - pos);
+            /* TinyUSB only starts a transfer once the CDC FIFO holds a full packet, so a trailing
+             * short chunk has to be flushed explicitly or it sits in the FIFO until the next
+             * write. Full chunks are handed over by that same threshold, so only the last one
+             * needs the flush. */
+            const bool flush = ((pos + plen) >= len);
             uint32_t start_ms = platform_time_ms();
-            while (target_serial_send_to_usb((uint8_t *)(buf + pos), plen, false, false) == false) {
+            while (target_serial_send_to_usb((uint8_t *)(buf + pos), plen, flush, false) == false) {
                 if (platform_time_ms() - start_ms >= RTT_IF_TX_TIMEOUT_MS) {
                     return 0; /* drop silently */
                 }
-                vTaskDelay(pdMS_TO_TICKS(RTT_IF_TX_RETRY_DELAY_MS));
+                vTaskDelay(PLATFORM_MS_TO_TICKS(RTT_IF_TX_RETRY_DELAY_MS));
             }
         }
     }
