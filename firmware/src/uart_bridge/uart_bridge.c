@@ -36,6 +36,7 @@
 #include "task.h"
 #include "timers.h"
 
+#include "platform_timing.h"
 #include "uart_bridge.h"
 
 /**********************************************************************************************************************
@@ -165,33 +166,16 @@ static uart_bridge_owner_slot_t s_owners[UART_BRIDGE_MAX_OWNERS] = {0};
 static uart_bridge_ctx_t *s_registered[UART_BRIDGE_MAX_CONTEXTS] = {0};
 
 /**
- * \brief Whether \ref uart_bridge_dma_irq_handler has been installed on the bridge's DMA IRQ line
- *        (see \ref UART_BRIDGE_DMA_IRQ_INDEX).
- *
- * Updated only under \c portENTER_CRITICAL together with \ref s_registered.
- */
-static bool s_dma_irq_installed = false;
-
-/**
  * \brief Per-UART dispatcher slot consulted by the bridge's central UART ISR thunks.
  *
  * Indexed by \c UART_NUM(uart) (0 for \c uart0, 1 for \c uart1).  The bridge publishes
  * a context pointer here under \c portENTER_CRITICAL whenever ownership of a UART
  * changes; the per-UART thunk reads its slot from ISR context and dispatches into
- * \ref uart_bridge_uart_isr_handler. A \c NULL entry means the UART has no current
- * owner and the IRQ line is masked in the NVIC.
+ * \ref uart_bridge_uart_isr_handler. A \c NULL entry means the UART has no current owner
+ * and the thunk returns without touching the peripheral — the NVIC line itself stays
+ * enabled for the life of the firmware (see \ref uart_bridge_arm_shared_irqs).
  */
 static uart_bridge_ctx_t *s_uart_ctx[NUM_UARTS] = {0};
-
-/**
- * \brief Lazy-install flags for the bridge's per-UART ISR thunks.
- *
- * Set under \c portENTER_CRITICAL on the first claim that touches a given UART.  The
- * handler is installed once via \c irq_set_exclusive_handler and never removed — the
- * bridge is the sole NVIC handler for both UART IRQ lines, so subsequent ownership
- * transitions only flip \ref s_uart_ctx and toggle the NVIC enable bit.
- */
-static bool s_uart_irq_installed[NUM_UARTS] = {0};
 
 /**
  * \brief Bridge structural-operations mutex.
@@ -371,6 +355,33 @@ static void uart_bridge_dma_irq_handler(void);
 static void uart_bridge_uart_isr_handler(uart_bridge_ctx_t *ctx);
 
 /**
+ * \brief Take the bridge mutex and verify \a ctx still drives a UART.
+ *
+ * Entry gate for the owner-task handlers: structural operations on the same context reach the
+ * bridge from the GDB task on the other core (\c swo_init, \c jtagtap_init), so without this a
+ * handler could reprogram DMA that teardown just aborted, or touch a UART left held in reset.
+ *
+ * \param[in,out] ctx Bridge context; \c NULL is rejected.
+ * \return \c true with the bridge mutex held, when \a ctx currently drives a UART; \c false with
+ *         the mutex not held otherwise, in which case the caller must return immediately.
+ */
+static bool uart_bridge_enter_handler(uart_bridge_ctx_t *ctx);
+
+/**
+ * \brief Install the bridge's ISRs and enable its NVIC lines on the calling core, once.
+ *
+ * Covers both UART IRQ lines and \ref UART_BRIDGE_DMA_IRQ_INDEX. The Pico SDK NVIC API is
+ * per-core (\c irq_set_enabled writes the calling core's NVIC, and the same hardware line is
+ * routed to both cores), so arming must happen exactly once from one known core: a line
+ * enabled on one core cannot be masked from the other, and enabling it on both would let the
+ * same ISR run concurrently on two cores. Ownership changes therefore never touch the NVIC —
+ * they gate the ISR through \ref s_uart_ctx and the UART's own \c IMSC mask, both of which are
+ * core-independent. Called from \ref uart_bridge_common_init, which runs on core 0 before the
+ * scheduler starts, so no critical section is needed and no other core is running yet.
+ */
+static void uart_bridge_arm_shared_irqs(void);
+
+/**
  * \brief NVIC thunk for \c uart0; dispatches to \ref uart_bridge_uart_isr_handler.
  */
 static void uart_bridge_uart0_isr(void);
@@ -485,7 +496,6 @@ static void uart_bridge_apply_binding_locked(uart_bridge_ctx_t *ctx, const uart_
     }
 
     const uint idx = UART_NUM(binding->uart);
-    const uint irq_num = UART_BRIDGE_UART_IRQ_NUM(binding->uart);
 
     portENTER_CRITICAL();
 
@@ -500,16 +510,11 @@ static void uart_bridge_apply_binding_locked(uart_bridge_ctx_t *ctx, const uart_
         gpio_set_pulls((uint)rx_gpio, true, false);
     }
 
-    /* Publish ctx into the dispatcher slot before the NVIC line is enabled so an
-     * IRQ that latches on the rising edge of irq_set_enabled cannot dispatch with
-     * a stale (or NULL) ctx. */
+    /* Claiming a UART never touches the NVIC (see uart_bridge_arm_shared_irqs): the line is
+     * already enabled, and publishing the slot is what makes the ISR dispatch to us. Safe to do
+     * before the peripheral is configured — uart_bridge_configure_uart arms IMSC afterwards, so
+     * no IRQ can be raised in between. */
     s_uart_ctx[idx] = ctx;
-
-    if (s_uart_irq_installed[idx] == false) {
-        irq_set_exclusive_handler(irq_num, s_uart_bridge_isrs[idx]);
-        s_uart_irq_installed[idx] = true;
-    }
-    irq_set_enabled(irq_num, true);
 
     portEXIT_CRITICAL();
 }
@@ -521,15 +526,13 @@ static void uart_bridge_revert_binding_locked(const uart_bridge_binding_t *bindi
     }
 
     const uint idx = UART_NUM(binding->uart);
-    const uint irq_num = UART_BRIDGE_UART_IRQ_NUM(binding->uart);
 
     portENTER_CRITICAL();
 
-    /* Mask the NVIC line and drop the dispatcher slot atomically with respect to a
-     * concurrent ISR on the other core: portENTER_CRITICAL takes the FreeRTOS spinlock
-     * that the ISR also takes via xTaskNotifyFromISR, so by the time we clear
-     * s_uart_ctx no in-flight ISR can still observe the old ctx. */
-    irq_set_enabled(irq_num, false);
+    /* Losing a UART never touches the NVIC either. What stops further ISR entries is the
+     * caller: uart_bridge_deinit_uart_locked masks IMSC and clears the RX flags first, which
+     * deasserts the level-sensitive UART line and therefore clears any NVIC pending bit on
+     * both cores. Clearing the slot here only keeps an already-entered ISR from dispatching. */
     s_uart_ctx[idx] = NULL;
 
     /* Return the binding's GPIOs to SIO so the next owner starts from a clean state
@@ -616,6 +619,37 @@ static void uart_bridge_dma_irq_handler(void)
     portYIELD_FROM_ISR(higher_priority_task_woken);
 }
 
+static bool uart_bridge_enter_handler(uart_bridge_ctx_t *ctx)
+{
+    if (ctx == NULL) {
+        return false;
+    }
+
+    uart_bridge_lock();
+
+    if (ctx->uart == NULL) {
+        uart_bridge_unlock();
+        return false;
+    }
+
+    return true;
+}
+
+static void uart_bridge_arm_shared_irqs(void)
+{
+    for (uint32_t i = 0; i < NUM_UARTS; i++) {
+        const uint irq_num = UART_BRIDGE_UART_IRQ_NUM(uart_get_instance(i));
+
+        irq_set_exclusive_handler(irq_num, s_uart_bridge_isrs[i]);
+        irq_set_enabled(irq_num, true);
+    }
+
+    const uint dma_irq_num = dma_get_irq_num(UART_BRIDGE_DMA_IRQ_INDEX);
+
+    irq_set_exclusive_handler(dma_irq_num, uart_bridge_dma_irq_handler);
+    irq_set_enabled(dma_irq_num, true);
+}
+
 /**********************************************************************************************************************
  * Public Functions
  **********************************************************************************************************************/
@@ -635,13 +669,14 @@ void uart_bridge_common_init(void)
 
     for (uint32_t i = 0; i < NUM_UARTS; i++) {
         s_uart_ctx[i] = NULL;
-        s_uart_irq_installed[i] = false;
     }
-
-    s_dma_irq_installed = false;
 
     s_bridge_mutex = xSemaphoreCreateMutex();
     assert(s_bridge_mutex != NULL);
+
+    /* Arm the shared lines only after the slots above are NULL and s_registered is cleared, so a
+     * line that fires before the first claim dispatches nothing. */
+    uart_bridge_arm_shared_irqs();
 }
 
 void uart_bridge_init(uart_bridge_ctx_t *ctx, const uart_bridge_config_t *cfg, TaskHandle_t owner_task)
@@ -693,37 +728,26 @@ void uart_bridge_init(uart_bridge_ctx_t *ctx, const uart_bridge_config_t *cfg, T
     }
     cfg->rx_ctrl_block_info[cfg->rx_buffer_count] = NULL;
 
-    const TickType_t timer_period_ticks = pdMS_TO_TICKS(cfg->rx_dma_max_timeout_ms);
+    const TickType_t timer_period_ticks = PLATFORM_MS_TO_TICKS(cfg->rx_dma_max_timeout_ms);
     ctx->rx_timeout_timer =
         xTimerCreate(cfg->timer_name, timer_period_ticks, pdFALSE, ctx, uart_bridge_rx_timeout_callback);
     assert(ctx->rx_timeout_timer != NULL);
 
-    /* s_registered[] and s_dma_irq_installed are read by uart_bridge_dma_irq_handler
-     * from ISR context, so the publish of a new entry plus the (one-shot) handler
-     * installation must be atomic with respect to that ISR. The bridge mutex would
-     * not suffice on its own; portENTER_CRITICAL is the right primitive here.
+    /* s_registered[] is read by uart_bridge_dma_irq_handler from ISR context, so publishing a
+     * new entry must be atomic with respect to that ISR. The bridge mutex would not suffice on
+     * its own; portENTER_CRITICAL is the right primitive here.
      *
-     * SMP / core-affinity note: irq_set_exclusive_handler / irq_set_enabled below
-     * apply only to the core that executes this function (the Pico SDK NVIC API is
-     * per-core).  uart_bridge_init is invoked from \c target_serial_init /
-     * \c traceswo_task_init, both of which run in the GDB task context (currently
-     * pinned to core 1 via GDB_TASK_CORE_AFFINITY), while the owner tasks themselves
-     * (target_serial, traceswo) are pinned to core 0 via TARGET_SERIAL_TASK_CORE_AFFINITY /
-     * TRACESWO_TASK_CORE_AFFINITY.  The DMA dispatcher therefore runs on a different
-     * core than the owner tasks, so any update to shared state from the dispatcher
-     * must remain SMP-safe with respect to the owner (e.g. \c rx_dma_buffer_full_mask
-     * is touched with \c Atomic_OR_u32 in the dispatcher and \c Atomic_AND_u32 in
-     * \c uart_bridge_rx_dma_process_buffers).  Owner code only touches peripheral
-     * registers (UART IMSC, DMA INTE / abort / ack), which are global and safe from
-     * any core; it does not flip per-core NVIC enables for the UART or DMA IRQ lines. */
+     * SMP note: the bridge's NVIC lines are already armed by uart_bridge_arm_shared_irqs on
+     * core 0, so this function performs no per-core NVIC work and may run from either core.
+     * Both the UART ISRs and the DMA dispatcher therefore execute on core 0, alongside the
+     * owner tasks (target_serial, traceswo, pinned via TARGET_SERIAL_TASK_CORE_AFFINITY /
+     * TRACESWO_TASK_CORE_AFFINITY), while core 1 is left to the GDB task and its PIO timing.
+     * State shared with the dispatcher must still be SMP-safe, because structural operations
+     * reach the bridge from the GDB task on core 1 (e.g. \c rx_dma_buffer_full_mask is touched
+     * with \c Atomic_OR_u32 in the dispatcher and \c Atomic_AND_u32 in
+     * \c uart_bridge_rx_dma_process_buffers). */
     portENTER_CRITICAL();
     uart_bridge_register_ctx(ctx);
-
-    if (s_dma_irq_installed == false) {
-        irq_set_exclusive_handler(dma_get_irq_num(UART_BRIDGE_DMA_IRQ_INDEX), uart_bridge_dma_irq_handler);
-        irq_set_enabled(dma_get_irq_num(UART_BRIDGE_DMA_IRQ_INDEX), true);
-        s_dma_irq_installed = true;
-    }
     portEXIT_CRITICAL();
 }
 
@@ -845,7 +869,7 @@ void uart_bridge_configure_uart(
             timer_period = ctx->cfg->rx_dma_max_timeout_ms;
         }
 
-        xTimerChangePeriod(ctx->rx_timeout_timer, pdMS_TO_TICKS(timer_period), portMAX_DELAY);
+        xTimerChangePeriod(ctx->rx_timeout_timer, PLATFORM_MS_TO_TICKS(timer_period), portMAX_DELAY);
 
         uart_ex_set_rx_and_timeout_irq_enabled(ctx->uart, true, true);
     } else {
@@ -862,6 +886,10 @@ void uart_bridge_configure_uart(
 
 void uart_bridge_rx_int_process(uart_bridge_ctx_t *ctx)
 {
+    if (uart_bridge_enter_handler(ctx) == false) {
+        return;
+    }
+
     if (ctx->rx_int_buf_pos > 0) {
         const uart_bridge_sink_result_e result = ctx->cfg->rx_sink(ctx, ctx->cfg->rx_buffers_base, ctx->rx_int_buf_pos,
             UART_BRIDGE_SINK_NO_FLUSH, UART_BRIDGE_SINK_ALLOW_DROP);
@@ -872,10 +900,16 @@ void uart_bridge_rx_int_process(uart_bridge_ctx_t *ctx)
     }
 
     uart_ex_set_rx_irq_enabled(ctx->uart, true);
+
+    uart_bridge_unlock();
 }
 
 void uart_bridge_rx_int_finish(uart_bridge_ctx_t *ctx)
 {
+    if (uart_bridge_enter_handler(ctx) == false) {
+        return;
+    }
+
     const uint32_t total_size = ctx->cfg->rx_buffer_size * ctx->cfg->rx_buffer_count;
 
     if (ctx->rx_int_buf_pos > 0) {
@@ -897,10 +931,16 @@ void uart_bridge_rx_int_finish(uart_bridge_ctx_t *ctx)
 
     ctx->rx_ongoing = false;
     uart_ex_set_rx_timeout_irq_enabled(ctx->uart, true);
+
+    uart_bridge_unlock();
 }
 
 void uart_bridge_rx_dma_process_buffers(uart_bridge_ctx_t *ctx)
 {
+    if (uart_bridge_enter_handler(ctx) == false) {
+        return;
+    }
+
     xTimerReset(ctx->rx_timeout_timer, 0);
 
     while (1) {
@@ -922,16 +962,36 @@ void uart_bridge_rx_dma_process_buffers(uart_bridge_ctx_t *ctx)
             UART_BRIDGE_RX_BUFFER_ADVANCE(ctx->rx_dma_next_buffer_to_send, ctx->cfg->rx_buffer_count);
         } else if (result == UART_BRIDGE_SINK_RETRY) {
             xTimerReset(ctx->rx_timeout_timer, 0);
-            vTaskDelay(pdMS_TO_TICKS(1));
+
+            /* Back-pressure can persist for an unbounded number of retries, so do not hold the
+             * bridge mutex across the delay, and re-validate ownership after re-acquiring it. */
+            uart_bridge_unlock();
+            vTaskDelay(PLATFORM_MS_TO_TICKS(1));
+            uart_bridge_lock();
+
+            if (ctx->uart == NULL) {
+                break;
+            }
         } else {
             break; /* UART_BRIDGE_SINK_STALL */
         }
     }
+
+    uart_bridge_unlock();
 }
 
 void uart_bridge_rx_dma_finish_receiving(uart_bridge_ctx_t *ctx)
 {
-    assert(ctx->rx_ongoing != false);
+    if (uart_bridge_enter_handler(ctx) == false) {
+        return;
+    }
+
+    /* Runtime check rather than an assert: the caller tests rx_ongoing before notifying us, but
+     * a concurrent reconfigure on core 1 can clear it before we get the mutex. */
+    if (ctx->rx_ongoing == false) {
+        uart_bridge_unlock();
+        return;
+    }
 
     /* Stop the UART from raising new RX DREQs and tear down the ctrl side of the chain so
      * the data channel cannot loop back into a fresh buffer behind our backs. */
@@ -994,14 +1054,18 @@ void uart_bridge_rx_dma_finish_receiving(uart_bridge_ctx_t *ctx)
 
     uint8_t *const tail_buf = ctx->cfg->rx_buffers_base + ((size_t)current_buffer * ctx->cfg->rx_buffer_size);
     ctx->cfg->rx_sink(ctx, tail_buf, data_in_buffer, UART_BRIDGE_SINK_FLUSH, UART_BRIDGE_SINK_ALLOW_DROP);
+
+    uart_bridge_unlock();
 }
 
 void uart_bridge_tx_dma_send(uart_bridge_ctx_t *ctx)
 {
-    if (ctx->tx_dma_channel == DMA_EX_CHANNEL_UNCLAIMED) {
+    if (uart_bridge_enter_handler(ctx) == false) {
         return;
     }
-    if (ctx->cfg->tx_source == NULL) {
+
+    if ((ctx->tx_dma_channel == DMA_EX_CHANNEL_UNCLAIMED) || (ctx->cfg->tx_source == NULL)) {
+        uart_bridge_unlock();
         return;
     }
 
@@ -1021,17 +1085,23 @@ void uart_bridge_tx_dma_send(uart_bridge_ctx_t *ctx)
     } else if (ctx->tx_ongoing) {
         ctx->tx_dma_finished = true;
     }
+
+    uart_bridge_unlock();
 }
 
 bool uart_bridge_tx_dma_check_finished(uart_bridge_ctx_t *ctx)
 {
-    if (ctx->tx_dma_channel == DMA_EX_CHANNEL_UNCLAIMED) {
+    /* No UART bound means there is nothing left to drain, so report the line as idle. */
+    if (uart_bridge_enter_handler(ctx) == false) {
         return true;
     }
-    if (ctx->uart == NULL) {
-        return true;
-    }
-    return !uart_ex_is_transmitting(ctx->uart);
+
+    const bool finished =
+        ((ctx->tx_dma_channel == DMA_EX_CHANNEL_UNCLAIMED) || (uart_ex_is_transmitting(ctx->uart) == false));
+
+    uart_bridge_unlock();
+
+    return finished;
 }
 
 static void uart_bridge_uart_isr_handler(uart_bridge_ctx_t *ctx)
@@ -1273,15 +1343,18 @@ static void uart_bridge_deinit_uart_locked(uart_bridge_ctx_t *ctx)
         uart_ex_set_rx_and_timeout_irq_enabled(ctx->uart, false, false);
         uart_ex_clear_rx_and_rx_timeout_irq_flags(ctx->uart);
 
-        /* Brief portENTER_CRITICAL window to flush any UART/DMA ISR still running
-         * on the other core. The ISR uses xTaskNotifyFromISR / xTimerResetFromISR
-         * which take the FreeRTOS spinlock that portENTER_CRITICAL waits on, so
-         * by the time we exit no ISR for this ctx can be in flight. */
+        /* Masking IMSC above deasserts the UART's level-sensitive IRQ line, so no new entry can
+         * be taken on either core. This critical section additionally drains an ISR that has
+         * already reached xTaskNotifyFromISR / xTimerResetFromISR, since those take the
+         * FreeRTOS spinlock portENTER_CRITICAL waits on. It does NOT cover an ISR that has only
+         * just read its dispatcher slot: the thunk loads s_uart_ctx before taking any spinlock,
+         * so that part of the handler can still be running here. */
         portENTER_CRITICAL();
         portEXIT_CRITICAL();
 
-        /* Roll back the active binding: remove its UART-IRQ handler and return
-         * its GPIO pins to SIO so the next owner starts from a clean state. */
+        /* Roll back the active binding: drop the dispatcher slot and return its GPIO pins to
+         * SIO so the next owner starts from a clean state. The ISR handler itself stays
+         * installed and its NVIC line stays enabled for the life of the firmware. */
         uart_bridge_revert_binding_locked(uart_bridge_find_binding(ctx->cfg, ctx->uart));
 
         uart_deinit(ctx->uart);
@@ -1298,6 +1371,11 @@ static void uart_bridge_deinit_uart_locked(uart_bridge_ctx_t *ctx)
     ctx->rx_dma_next_buffer_to_send = 0;
     ctx->tx_ongoing = false;
     ctx->tx_dma_finished = false;
+
+    /* uart_deinit left the block held in reset, so the context must stop advertising it: this is
+     * the predicate uart_bridge_enter_handler gates on, and it also keeps uart_bridge_try_claim
+     * from tearing the same already-reset UART down a second time. */
+    ctx->uart = NULL;
 }
 
 void uart_bridge_deinit_uart(uart_bridge_ctx_t *ctx)
@@ -1340,25 +1418,13 @@ void uart_bridge_deinit(uart_bridge_ctx_t *ctx)
         ctx->tx_dma_channel = DMA_EX_CHANNEL_UNCLAIMED;
     }
 
-    /* Remove from the DMA dispatcher and tear down the shared IRQ if this was the
-     * last registered context. The window must be atomic w.r.t. the dispatcher,
-     * which runs in IRQ context; the bridge mutex alone is insufficient there. */
+    /* Remove from the DMA dispatcher. The window must be atomic w.r.t. the dispatcher, which
+     * runs in IRQ context; the bridge mutex alone is insufficient there. The shared IRQ lines
+     * are deliberately left armed: they belong to uart_bridge_arm_shared_irqs and can only be
+     * masked from the core that enabled them, which is not necessarily this one. Dropping the
+     * dispatcher entry is what stops delivery to this context. */
     portENTER_CRITICAL();
     uart_bridge_unregister_ctx(ctx);
-
-    bool any_registered = false;
-    for (uint32_t i = 0; i < UART_BRIDGE_MAX_CONTEXTS; i++) {
-        if (s_registered[i] != NULL) {
-            any_registered = true;
-            break;
-        }
-    }
-
-    if ((!any_registered) && (s_dma_irq_installed)) {
-        irq_set_enabled(dma_get_irq_num(UART_BRIDGE_DMA_IRQ_INDEX), false);
-        irq_remove_handler(dma_get_irq_num(UART_BRIDGE_DMA_IRQ_INDEX), uart_bridge_dma_irq_handler);
-        s_dma_irq_installed = false;
-    }
     portEXIT_CRITICAL();
 
     uart_bridge_unlock();

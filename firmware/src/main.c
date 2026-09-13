@@ -122,10 +122,6 @@ _Noreturn static void gdb_thread(void *params)
 
     platform_init();
 
-    /* Create the bridge mutex before any task that uses uart_bridge is allowed
-     * to run. xSemaphoreCreateMutex must not be called from a critical section. */
-    uart_bridge_common_init();
-
     vTaskSuspendAll();
 
     usb_cdc_register_listener(USB_CDC_GDB, xTaskGetCurrentTaskHandle(),
@@ -171,6 +167,13 @@ void main(void)
 #endif
 
     multicore_reset_core1();
+
+    /* Must run here, on core 0, and before the scheduler starts: besides creating the bridge
+     * mutex this arms the UART and DMA_IRQ_0 lines, and the Pico SDK NVIC API is per-core, so
+     * the calling core is the one that will service every uart_bridge interrupt. Core 0 keeps
+     * them next to the target-serial and SWO tasks and off core 1, which runs the GDB task and
+     * its SWD/JTAG PIO timing. */
+    uart_bridge_common_init();
 
 #if configUSE_CORE_AFFINITY
     const BaseType_t result = xTaskCreateAffinitySet(

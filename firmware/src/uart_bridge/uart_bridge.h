@@ -67,14 +67,20 @@
 /**
  * \brief Slot index for the transmit-side UART GPIO in \ref uart_bridge_binding_t::pins.
  *
- * Main UART: \c uart_tx. Alternate bindings: JTAG mux line used as probe TX (typically \c tdo).
+ * Slots are named after the UART peripheral's own direction, not after the JTAG signal that
+ * happens to be muxed onto the pin. Main UART: \c uart_tx. TDI/TDO binding: \c tdi, which is the
+ * probe's output and carries the \c UART0 TX function of its GPIO. SWO binding: \c tdi as well,
+ * declared with \c GPIO_FUNC_SIO so the pin stops driving while SWO owns the UART.
  */
 #define UART_BRIDGE_BINDING_PIN_TX (0u)
 
 /**
  * \brief Slot index for the receive-side UART GPIO in \ref uart_bridge_binding_t::pins.
  *
- * Main UART: \c uart_rx. Alternate bindings: mux line used as probe RX (\c tdi) or SIO for SWO (\c tdi).
+ * Main UART: \c uart_rx. TDI/TDO and SWO bindings: \c tdo, which is the probe's input and carries
+ * the \c UART0 RX function of its GPIO. \ref uart_bridge_try_claim enables an internal pull-up on
+ * this slot, so it must hold the pin the UART actually receives on — otherwise the receive line
+ * is left floating and the UART sees noise or a break while nothing drives it.
  */
 #define UART_BRIDGE_BINDING_PIN_RX (1u)
 
@@ -264,9 +270,9 @@ typedef struct uart_bridge_pin_setup {
  * Owners declare one binding per UART instance they may switch to (main UART, TDI/TDO
  * UART, SWO UART, ...).  The bridge consults the binding when \ref uart_bridge_try_claim
  * switches contexts between UARTs and applies / reverts the GPIO alternate-function
- * map accordingly.  The bridge owns the UART-IRQ handler internally; owners do not
- * declare an ISR thunk and the IRQ line is resolved from \ref uart at compile time
- * via \ref UART_BRIDGE_UART_IRQ_NUM.
+ * map accordingly.  The bridge owns the UART-IRQ handler internally; owners do not declare an
+ * ISR thunk, and a claim routes the IRQ by publishing the context into the bridge's per-UART
+ * dispatcher slot rather than by touching the NVIC (see \ref uart_bridge_common_init).
  */
 typedef struct uart_bridge_binding {
     uart_inst_t *uart; /**< UART instance this binding targets. */
@@ -316,10 +322,9 @@ typedef struct uart_bridge_config {
      * Array of UART hardware bindings this context may switch to.
      *
      * The bridge picks an entry by matching \c new_uart in \ref uart_bridge_try_claim
-     * and uses it to drive GPIO alternate-function selection.  The UART IRQ line is
-     * derived from \c binding->uart through \ref UART_BRIDGE_UART_IRQ_NUM and dispatched
-     * by the bridge's central per-UART thunk; owners no longer declare per-binding
-     * ISR thunks.
+     * and uses it to drive GPIO alternate-function selection.  Interrupts from
+     * \c binding->uart are dispatched by the bridge's central per-UART thunk; owners no
+     * longer declare per-binding ISR thunks.
      *
      * Owners are free to mutate \c pins[].gpio at init time (after the platform pin
      * map is available); the bridge never writes to this array.
@@ -367,10 +372,19 @@ struct uart_bridge_ctx {
 /**
  * \brief One-time global initialisation of the bridge subsystem.
  *
- * Creates the bridge structural-operations mutex via \c xSemaphoreCreateMutex.
- * Must be called exactly once, from a single-threaded context before the scheduler
- * starts or before any task that invokes the bridge API is allowed to run.
- * Must not be called from inside a critical section or from an ISR.
+ * Creates the bridge structural-operations mutex via \c xSemaphoreCreateMutex, then installs the
+ * bridge's ISRs and enables its NVIC lines: both UART IRQ lines and \c DMA_IRQ_0.
+ *
+ * Must be called exactly once, from a single-threaded context before the scheduler starts or
+ * before any task that invokes the bridge API is allowed to run. Must not be called from inside
+ * a critical section or from an ISR.
+ *
+ * \note The calling core matters and is part of the contract. The Pico SDK NVIC API is per-core,
+ *       so the core that runs this function is the core that will service every bridge
+ *       interrupt, and no later call can move or mask those lines from the other core. Call it
+ *       from \c main before \c vTaskStartScheduler so the lines land on core 0, together with
+ *       the owner tasks; arming them from the GDB task would put UART and SWO interrupt load on
+ *       core 1, where the SWD/JTAG PIO timing lives.
  */
 void uart_bridge_common_init(void);
 
@@ -381,12 +395,14 @@ void uart_bridge_common_init(void);
  * hardware is driven before the first \ref uart_bridge_try_claim), claims DMA
  * channels (RX, RX control, and TX when \c cfg->tx_buffer is non-\c NULL), populates
  * \c cfg->rx_ctrl_block_info with pointers into \c cfg->rx_buffers_base, creates the
- * per-context RX-idle timer, and on first call installs the exclusive
- * \c DMA_IRQ_0 dispatcher.
+ * per-context RX-idle timer, and registers \a ctx with the \c DMA_IRQ_0 dispatcher.
+ *
+ * Performs no NVIC work — \ref uart_bridge_common_init has already armed the shared lines — so
+ * it may be called from either core.
  *
  * Does NOT touch the ownership table; call \ref uart_bridge_try_claim before driving
- * the UART hardware.  The first claim also performs binding-driven GPIO and UART-IRQ
- * installation; \ref uart_bridge_init only validates \c cfg->bindings.
+ * the UART hardware.  The first claim also performs binding-driven GPIO setup;
+ * \ref uart_bridge_init only validates \c cfg->bindings.
  *
  * \param[out] ctx        Caller-provided context storage.
  * \param[in]  cfg        Owner's static config (must outlive \a ctx).
@@ -413,6 +429,11 @@ void uart_bridge_configure_uart(
 /**
  * \brief Drain the INT-mode RX buffer into the sink and re-arm the RX FIFO IRQ.
  *
+ * Like every owner-task handler below, this takes the bridge mutex for its duration and is a
+ * no-op when \a ctx currently drives no UART, so it cannot collide with a \ref uart_bridge_try_claim
+ * or \ref uart_bridge_deinit_uart issued for the same context from another task or core.
+ * Call from task context only.
+ *
  * \param[in,out] ctx Bridge context.
  */
 void uart_bridge_rx_int_process(uart_bridge_ctx_t *ctx);
@@ -420,6 +441,8 @@ void uart_bridge_rx_int_process(uart_bridge_ctx_t *ctx);
 /**
  * \brief Finalise an INT-mode RX session: flush remaining FIFO bytes, sink with \c flush=true,
  *        re-arm the RX timeout IRQ.
+ *
+ * Takes the bridge mutex; no-op when \a ctx drives no UART. Task context only.
  *
  * \param[in,out] ctx Bridge context.
  */
@@ -432,12 +455,19 @@ void uart_bridge_rx_int_finish(uart_bridge_ctx_t *ctx);
  * has its full-bit set and the sink keeps accepting; honours back-pressure and
  * decoder-stall via \ref UART_BRIDGE_SINK_STALL / \ref UART_BRIDGE_SINK_RETRY.
  *
+ * Takes the bridge mutex; no-op when \a ctx drives no UART. The mutex is dropped around the
+ * \ref UART_BRIDGE_SINK_RETRY delay so a stalled decoder cannot block structural operations,
+ * and the loop aborts if ownership was lost while sleeping. Task context only.
+ *
  * \param[in,out] ctx Bridge context.
  */
 void uart_bridge_rx_dma_process_buffers(uart_bridge_ctx_t *ctx);
 
 /**
  * \brief Finalise a DMA-mode RX session: drain in-flight buffer, restart control DMA.
+ *
+ * Takes the bridge mutex; no-op when \a ctx drives no UART or when no RX session is in flight
+ * any more. Task context only.
  *
  * \param[in,out] ctx Bridge context.
  */
@@ -450,6 +480,10 @@ void uart_bridge_rx_dma_finish_receiving(uart_bridge_ctx_t *ctx);
  * transfer is still in flight, \c ctx->tx_dma_finished is raised so the owner task can
  * poll \ref uart_bridge_tx_dma_check_finished.
  *
+ * Takes the bridge mutex and is a no-op when \a ctx drives no UART — in that case
+ * \c cfg->tx_source is not called at all, so pending bytes stay in the source and
+ * back-pressure keeps working. Task context only.
+ *
  * \param[in,out] ctx Bridge context.
  */
 void uart_bridge_tx_dma_send(uart_bridge_ctx_t *ctx);
@@ -457,11 +491,14 @@ void uart_bridge_tx_dma_send(uart_bridge_ctx_t *ctx);
 /**
  * \brief Check whether the UART line has fully drained after a TX DMA completion.
  *
- * Pure helper: looks only at the hardware state of the bound UART and the TX channel
- * claim. It does NOT inspect \c ctx->tx_ongoing or \c ctx->tx_dma_finished, so callers
- * driving the TX state machine must check those flags themselves before treating a
- * \c true return value as "transfer complete and TX idle". A bare \c true here only
- * means "no TX configured, no UART bound, or the PL011 \c FR.BUSY bit is clear".
+ * Looks only at the hardware state of the bound UART and the TX channel claim. It does NOT
+ * inspect \c ctx->tx_ongoing or \c ctx->tx_dma_finished, so callers driving the TX state machine
+ * must check those flags themselves before treating a \c true return value as "transfer complete
+ * and TX idle". A bare \c true here only means "no TX configured, no UART bound, or the PL011
+ * \c FR.BUSY bit is clear".
+ *
+ * Takes the bridge mutex, so the \c FR.BUSY read cannot race a concurrent teardown of the same
+ * context. Task context only.
  *
  * \param[in,out] ctx Bridge context.
  * \return \c true if the UART transmitter is idle (or TX is disabled / no UART bound).
@@ -556,12 +593,18 @@ uart_bridge_ctx_t *uart_bridge_get_owner(uart_inst_t *uart);
  *     - \c uart_ex_set_dma_req_enabled(false, false)
  *     - \c uart_ex_set_rx_and_timeout_irq_enabled(false, false)
  *     - \c uart_ex_clear_rx_and_rx_timeout_irq_flags
- *     - mask the binding's UART IRQ line in the NVIC and retract the bridge's
- *       per-UART dispatcher slot for \c ctx (the central ISR handler itself
- *       stays installed for the lifetime of the bridge)
+ *     - retract the bridge's per-UART dispatcher slot for \c ctx (the central ISR
+ *       handler stays installed and its NVIC line stays enabled for the lifetime of
+ *       the bridge; see \ref uart_bridge_common_init)
  *     - return the binding's GPIO pins to \c GPIO_FUNC_SIO
  *     - \c uart_deinit
  *  4. Reset all runtime-state fields (rx/tx ongoing, buffer indices, masks).
+ *  5. Clear \c ctx->uart.
+ *
+ * Step 5 matters: \c uart_deinit leaves the UART block held in reset, so the context must stop
+ * advertising it. \c ctx->uart is the predicate the owner-task handlers use to decide whether
+ * touching the peripheral is legal, and it also keeps \ref uart_bridge_try_claim from tearing the
+ * same already-reset UART down a second time.
  *
  * Does \b not release the ownership table entry and does \b not unclaim DMA channels.
  * Call \ref uart_bridge_release after this when ownership should also be surrendered.
@@ -575,8 +618,8 @@ void uart_bridge_deinit_uart(uart_bridge_ctx_t *ctx);
  *
  * Calls \ref uart_bridge_deinit_uart, then \ref uart_bridge_release, deletes the
  * RX-idle timer, unclaims all DMA channels, and removes the context from the
- * \c DMA_IRQ_0 dispatcher (uninstalling the exclusive handler when no other
- * context remains registered).
+ * \c DMA_IRQ_0 dispatcher.  The shared IRQ lines stay armed: they are owned by
+ * \ref uart_bridge_common_init and can only be masked from the core that enabled them.
  *
  * Intended for system-shutdown or module-destroy scenarios; not used in normal
  * operation where only the UART hardware needs to be released temporarily.
