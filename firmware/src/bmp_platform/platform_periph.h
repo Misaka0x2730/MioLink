@@ -26,6 +26,15 @@
 
 #define PIN_NOT_CONNECTED (0xFF) /**< GPIO number sentinel for unpopulated pins */
 
+/**
+ * \brief Convert a pin-map entry into the signed GPIO index used by \c uart_bridge bindings.
+ *
+ * Maps \ref PIN_NOT_CONNECTED to \c -1 (\c UART_BRIDGE_PIN_UNUSED) so the bridge never sees 0xFF.
+ *
+ * \param[in] pin Pin number from a platform pin map.
+ */
+#define PLATFORM_PIN_TO_GPIO(pin) (((pin) == PIN_NOT_CONNECTED) ? (-1) : ((int)(pin)))
+
 #define TARGET_SERIAL_UART_MAIN    (uart1) /**< Primary target UART instance. */
 #define TARGET_SERIAL_UART_TDI_TDO (uart0) /**< Alternate UART on TDI/TDO when muxed. */
 

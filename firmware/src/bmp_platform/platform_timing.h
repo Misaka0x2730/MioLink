@@ -29,6 +29,8 @@
 
 #include "general.h"
 
+#include "FreeRTOS.h"
+
 /**********************************************************************************************************************
  * Public Definitions
  **********************************************************************************************************************/
@@ -37,6 +39,19 @@
  * \brief Default SWD/JTAG interface frequency (Hz) when nothing else is configured.
  */
 #define PLATFORM_DEFAULT_FREQUENCY (4000000UL)
+
+/**
+ * \brief Convert milliseconds to FreeRTOS ticks, rounding up instead of down.
+ *
+ * \c pdMS_TO_TICKS truncates, so with \c CONFIG_FREERTOS_TICK_RATE_HZ below 1000 every delay
+ * shorter than one tick period collapses to zero: \c vTaskDelay(0) turns into a busy-spin and a
+ * zero software-timer period is invalid. Rounding up yields at least one tick for any non-zero
+ * \a ms, which keeps the whole 100..10000 Hz range configurable in \c cmake/options.cmake usable.
+ *
+ * \param[in] ms Interval in milliseconds.
+ * \return Tick count, never 0 unless \a ms is 0.
+ */
+#define PLATFORM_MS_TO_TICKS(ms) ((TickType_t)((((uint64_t)(ms) * (uint64_t)configTICK_RATE_HZ) + 999ULL) / 1000ULL))
 
 /**********************************************************************************************************************
  * Public Functions Prototypes

@@ -38,6 +38,7 @@
 #include "tap_pio.h"
 #include "swd.h"
 #include "maths_utils.h"
+#include "gdb_packet.h"
 
 #include "pio_swd_miolink_rev_a.pio.h"
 #include "pio_swd_miolink_rev_b.pio.h"
@@ -49,6 +50,8 @@
  **********************************************************************************************************************/
 
 #define SWDP_ACK_OK (0x01U) /**< Three-bit SWD ACK value indicating OK. */
+/** Three-bit SWD ACK reported when the PIO read times out; handled by \c adiv5_swd_clear_error. */
+#define SWDP_ACK_NO_RESPONSE (0x07U)
 
 /**
  * \brief Sideset optional-bit cost in PIO instruction encoding.
@@ -65,7 +68,7 @@
 #define SWD_DATA_BITS            (32U) /**< SWD data phase length in bits (one 32-bit word). */
 #define SWD_PARITY_BITS          (1U)  /**< Parity bit count appended after the SWD data phase. */
 #define SWD_DATA_AND_PARITY_BITS (SWD_DATA_BITS + SWD_PARITY_BITS) /**< Data + parity tick count. */
-#define SWD_IDLE_DATA            (0U)  /**< TMS pattern driven during idle cycles (line held low). */
+#define SWD_IDLE_DATA            (0U) /**< TMS pattern driven during idle cycles (line held low). */
 
 /**
  * \brief TX FIFO words queued after the ADIv5 ACK check for a read transaction.
@@ -87,7 +90,7 @@
  * \brief Extract the 3-bit SWD ACK from the 32-bit RX FIFO word produced by the SWD PIO.
  *
  * The SM left-justifies the response inside its ISR (autopush MSB-first with 32-bit threshold),
- * so the ACK lives in the top \ref SWD_ACK_BITS bits — i.e. \c bits[31:29] in the FIFO word.
+ * so the ACK lives in the top \ref SWD_ACK_BITS bits - i.e. \c bits[31:29] in the FIFO word.
  *
  * \param[in] fifo_word 32-bit word pulled from the SWD PIO RX FIFO.
  */
@@ -146,7 +149,7 @@ typedef struct {
     const struct pio_program *swd_seq_in_turnaround;         /**< SWD sequence-in path including turnaround. */
     const struct pio_program *swd_seq_in;                    /**< SWD sequence-in without turnaround. */
     const struct pio_program *swd_adiv5_check_ack;           /**< ADIv5 ACK check-and-branch helper program. */
-    const struct pio_program *swd_turnaround_float_to_drive; /**< Float→drive SWDIO turnaround. */
+    const struct pio_program *swd_turnaround_float_to_drive; /**< Float->drive SWDIO turnaround. */
 } swd_board_program_t;
 
 /**
@@ -215,6 +218,14 @@ static const swd_board_program_t pico_programs = {
 
 static swdio_status_t tms_dir = SWDIO_STATUS_FLOAT; /**< Cached SWDIO driver state to elide redundant turnarounds. */
 
+/**
+ * \brief \c true once \ref swdptap_init has programmed the PIO for an identified board.
+ *
+ * Every transport entry point bails out while this is \c false, so an unidentified board (no pin
+ * map, no PIO program) answers "no response" instead of dereferencing a \c NULL program table.
+ */
+static bool s_swd_ready = false;
+
 /**********************************************************************************************************************
  * Public Data
  **********************************************************************************************************************/
@@ -226,6 +237,16 @@ swd_proc_s swd_proc = {0}; /**< Black Magic SWD procedure vtable, populated by \
  **********************************************************************************************************************/
 
 /**
+ * \brief Whether the SWD programs are loaded and SM0 still belongs to SWD.
+ *
+ * \c jtagtap_init clears the shared instruction memory and reprograms SM0, so \ref s_swd_ready alone is stale
+ * after a JTAG scan; a command issued then would feed SWD words to the JTAG program.
+ *
+ * \return \c true when SWD commands may be issued.
+ */
+static bool swdptap_is_ready(void);
+
+/**
  * \brief Resolve the SWD PIO program set for the active board.
  *
  * \return Pointer to the board-specific program table.
@@ -233,20 +254,34 @@ swd_proc_s swd_proc = {0}; /**< Black Magic SWD procedure vtable, populated by \
 static const swd_board_program_t *swdtap_get_board_programs(void);
 
 /**
+ * \brief Drive the SWD pins to the post-init baseline: TCK low, SWDIO floating, TMS_DIR (if any) low.
+ *
+ * Shared by \ref swdptap_init and the PIO recovery hook, so the \ref tms_dir cache and the real
+ * pin state cannot drift apart after a watchdog recovery interrupted a command half-way.
+ *
+ * \param[in] target_pins Active board pin map.
+ */
+static void swdptap_set_pin_baseline(const platform_target_pins_t *target_pins);
+
+/**
+ * \brief \ref tap_pio_set_recover_hook callback: restore the pin baseline and reset \ref tms_dir.
+ */
+static void swdptap_recover_hook(void);
+
+/**
  * \brief Build a PIO command stream for a single seq-in/seq-out (with optional parity).
  *
  * \param[out] buffer       Destination buffer (must hold at least \ref TAP_PIO_DMA_BUF_SIZE words).
- * \param[in]  clock_cycles Number of bits to shift (0 < cycles ≤ 32).
+ * \param[in]  clock_cycles Number of bits to shift (0 < cycles <= 32).
  * \param[in]  data         Data word (for seq-out only).
  * \param[in]  in           \c true for seq-in, \c false for seq-out.
  * \param[in]  parity       Append parity handling sequence.
  * \return Number of words written to \a buffer.
  */
-static uint8_t swdtap_prepare_pio_seq(
-    uint32_t *buffer, uint32_t clock_cycles, uint32_t data, bool in, bool parity);
+static uint8_t swdtap_prepare_pio_seq(uint32_t *buffer, uint32_t clock_cycles, uint32_t data, bool in, bool parity);
 
 /**
- * \brief SWD bare seq-in helper (no parity) — wired into \c swd_proc.seq_in.
+ * \brief SWD bare seq-in helper (no parity) - wired into \c swd_proc.seq_in.
  *
  * \param[in] clock_cycles Number of bits to shift in; must be in 1..\ref TAP_PIO_MAX_TICKS_PER_TRANSFER.
  * \return Received value, or 0 when \a clock_cycles is out of range.
@@ -254,7 +289,7 @@ static uint8_t swdtap_prepare_pio_seq(
 static uint32_t swdptap_seq_in(size_t clock_cycles);
 
 /**
- * \brief SWD seq-in with parity check — wired into \c swd_proc.seq_in_parity.
+ * \brief SWD seq-in with parity check - wired into \c swd_proc.seq_in_parity.
  *
  * \param[out] ret          Receives the value.
  * \param[in]  clock_cycles Number of bits to shift in; must be in 1..\ref TAP_PIO_MAX_TICKS_PER_TRANSFER.
@@ -263,15 +298,15 @@ static uint32_t swdptap_seq_in(size_t clock_cycles);
 static bool swdptap_seq_in_parity(uint32_t *ret, size_t clock_cycles);
 
 /**
- * \brief SWD seq-out helper (no parity) — wired into \c swd_proc.seq_out.
+ * \brief SWD seq-out helper (no parity) - wired into \c swd_proc.seq_out.
  *
- * \param[in] tms_states   Value to shift out (≤ 32 bits).
+ * \param[in] tms_states   Value to shift out (<= 32 bits).
  * \param[in] clock_cycles Number of bits to shift; out-of-range requests are ignored.
  */
 static void swdptap_seq_out(uint32_t tms_states, size_t clock_cycles);
 
 /**
- * \brief SWD seq-out with parity — wired into \c swd_proc.seq_out_parity.
+ * \brief SWD seq-out with parity - wired into \c swd_proc.seq_out_parity.
  *
  * \param[in] tms_states   Value to shift out.
  * \param[in] clock_cycles Number of bits to shift; out-of-range requests are ignored.
@@ -288,12 +323,16 @@ static void swdptap_seq_out_parity(uint32_t tms_states, size_t clock_cycles);
  * \param[in]  check_ack Insert the ACK-check program after the request.
  * \return Number of words written to \a buffer.
  */
-static uint8_t swdtap_adiv5_prepare_pio_seq(
-    uint32_t *buffer, uint8_t request, uint32_t data, bool rnw, bool check_ack);
+static uint8_t swdtap_adiv5_prepare_pio_seq(uint32_t *buffer, uint8_t request, uint32_t data, bool rnw, bool check_ack);
 
 /**********************************************************************************************************************
  * Private Functions
  **********************************************************************************************************************/
+
+static bool swdptap_is_ready(void)
+{
+    return ((s_swd_ready) && (tap_pio_get_transport() == TAP_PIO_TRANSPORT_SWD));
+}
 
 static const swd_board_program_t *swdtap_get_board_programs(void)
 {
@@ -302,8 +341,7 @@ static const swd_board_program_t *swdtap_get_board_programs(void)
     assert(device_type != PLATFORM_DEVICE_TYPE_NOT_SET);
 
     switch (device_type) {
-    case PLATFORM_DEVICE_TYPE_MIOLINK:
-    {
+    case PLATFORM_DEVICE_TYPE_MIOLINK: {
         const int platform_hw_version = platform_hwversion();
         if (platform_hw_version == PLATFORM_MIOLINK_REV_A) {
             p_board_program = &miolink_rev_a_programs;
@@ -332,6 +370,28 @@ static const swd_board_program_t *swdtap_get_board_programs(void)
     assert(p_board_program != NULL);
 
     return p_board_program;
+}
+
+static void swdptap_set_pin_baseline(const platform_target_pins_t *target_pins)
+{
+    uint32_t tms_dir_mask = 0;
+    if (target_pins->tms_dir != PIN_NOT_CONNECTED) {
+        tms_dir_mask = (1U << target_pins->tms_dir);
+    }
+
+    pio_sm_set_pindirs_with_mask(TAP_PIO_SWD, TAP_PIO_SM_SWD, tms_dir_mask | (1U << target_pins->tck),
+        tms_dir_mask | (1U << target_pins->tck) | (1U << target_pins->tms));
+    pio_sm_set_pins_with_mask(
+        TAP_PIO_SWD, TAP_PIO_SM_SWD, 0, tms_dir_mask | (1U << target_pins->tck) | (1U << target_pins->tms));
+
+    tms_dir = SWDIO_STATUS_FLOAT;
+}
+
+static void swdptap_recover_hook(void)
+{
+    if (swdptap_is_ready()) {
+        swdptap_set_pin_baseline(platform_get_target_pins());
+    }
 }
 
 static uint8_t swdtap_prepare_pio_seq(
@@ -388,16 +448,24 @@ static uint8_t swdtap_prepare_pio_seq(
 
 static uint32_t swdptap_seq_in(const size_t clock_cycles)
 {
-    if ((clock_cycles == 0) || (clock_cycles > TAP_PIO_MAX_TICKS_PER_TRANSFER)) {
+    if ((!swdptap_is_ready()) || (clock_cycles == 0) || (clock_cycles > TAP_PIO_MAX_TICKS_PER_TRANSFER)) {
         return 0;
     }
 
     uint32_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
     const uint8_t data_amount = swdtap_prepare_pio_seq(pio_buffer, clock_cycles, 0, true, false);
 
-    tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount);
-    const uint32_t value =
-        (pio_sm_get_blocking(TAP_PIO_SWD, TAP_PIO_SM_SWD) >> (TAP_PIO_MAX_TICKS_PER_TRANSFER - clock_cycles));
+    if (tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount) == false) {
+        return 0;
+    }
+
+    uint32_t raw_value = 0;
+    if (tap_pio_get_rx_timeout(TAP_PIO_SWD, TAP_PIO_SM_SWD, &raw_value) == false) {
+        /* The state machine has been recovered; skip the stall wait it can no longer satisfy. */
+        return 0;
+    }
+
+    const uint32_t value = (raw_value >> (TAP_PIO_MAX_TICKS_PER_TRANSFER - clock_cycles));
     tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
 
     pio_sm_clear_fifos(TAP_PIO_SWD, TAP_PIO_SM_SWD);
@@ -411,7 +479,7 @@ static bool swdptap_seq_in_parity(uint32_t *ret, const size_t clock_cycles)
         return false;
     }
 
-    if ((clock_cycles == 0) || (clock_cycles > TAP_PIO_MAX_TICKS_PER_TRANSFER)) {
+    if ((!swdptap_is_ready()) || (clock_cycles == 0) || (clock_cycles > TAP_PIO_MAX_TICKS_PER_TRANSFER)) {
         *ret = 0;
         return false;
     }
@@ -419,17 +487,29 @@ static bool swdptap_seq_in_parity(uint32_t *ret, const size_t clock_cycles)
     uint32_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
     const uint8_t data_amount = swdtap_prepare_pio_seq(pio_buffer, clock_cycles, 0, true, true);
 
-    tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount);
+    if (tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount) == false) {
+        *ret = 0;
+        return false;
+    }
 
     uint32_t value = 0;
     bool parity_read = false;
 
     if (clock_cycles == TAP_PIO_MAX_TICKS_PER_TRANSFER) {
-        value = pio_sm_get_blocking(TAP_PIO_SWD, TAP_PIO_SM_SWD);
-        parity_read = (pio_sm_get_blocking(TAP_PIO_SWD, TAP_PIO_SM_SWD) != 0);
+        uint32_t parity_word = 0;
+        if ((tap_pio_get_rx_timeout(TAP_PIO_SWD, TAP_PIO_SM_SWD, &value) == false) ||
+            (tap_pio_get_rx_timeout(TAP_PIO_SWD, TAP_PIO_SM_SWD, &parity_word) == false)) {
+            *ret = 0;
+            return false;
+        }
+        parity_read = (parity_word != 0);
     } else {
-        const uint32_t packed =
-            pio_sm_get_blocking(TAP_PIO_SWD, TAP_PIO_SM_SWD) >> (TAP_PIO_MAX_TICKS_PER_TRANSFER - clock_cycles - 1U);
+        uint32_t packed = 0;
+        if (tap_pio_get_rx_timeout(TAP_PIO_SWD, TAP_PIO_SM_SWD, &packed) == false) {
+            *ret = 0;
+            return false;
+        }
+        packed >>= (TAP_PIO_MAX_TICKS_PER_TRANSFER - clock_cycles - 1U);
         parity_read = ((packed & (1UL << clock_cycles)) != 0);
         value = packed & ((1UL << clock_cycles) - 1U);
     }
@@ -445,30 +525,32 @@ static bool swdptap_seq_in_parity(uint32_t *ret, const size_t clock_cycles)
 
 static void swdptap_seq_out(const uint32_t tms_states, const size_t clock_cycles)
 {
-    if ((clock_cycles == 0) || (clock_cycles > TAP_PIO_MAX_TICKS_PER_TRANSFER)) {
+    if ((!swdptap_is_ready()) || (clock_cycles == 0) || (clock_cycles > TAP_PIO_MAX_TICKS_PER_TRANSFER)) {
         return;
     }
 
     uint32_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
     const uint8_t data_amount = swdtap_prepare_pio_seq(pio_buffer, clock_cycles, tms_states, false, false);
 
-    tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount);
-    tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+    if (tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount)) {
+        tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+    }
 
     pio_sm_clear_fifos(TAP_PIO_SWD, TAP_PIO_SM_SWD);
 }
 
 static void swdptap_seq_out_parity(const uint32_t tms_states, const size_t clock_cycles)
 {
-    if ((clock_cycles == 0) || (clock_cycles > TAP_PIO_MAX_TICKS_PER_TRANSFER)) {
+    if ((!swdptap_is_ready()) || (clock_cycles == 0) || (clock_cycles > TAP_PIO_MAX_TICKS_PER_TRANSFER)) {
         return;
     }
 
     uint32_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
     const uint8_t data_amount = swdtap_prepare_pio_seq(pio_buffer, clock_cycles, tms_states, false, true);
 
-    tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount);
-    tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+    if (tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount)) {
+        tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+    }
 
     pio_sm_clear_fifos(TAP_PIO_SWD, TAP_PIO_SM_SWD);
 }
@@ -546,12 +628,24 @@ void swdptap_init(void)
     const platform_target_pins_t *target_pins = platform_get_target_pins();
     assert(target_pins != NULL);
 
-    uint32_t tms_dir_mask = 0;
+    /* The vtable always points at real functions; they bail out while s_swd_ready is false, so
+     * upstream code that calls through swd_proc after a refused init cannot hit a NULL pointer. */
+    s_swd_ready = false;
+    swd_proc.seq_in = swdptap_seq_in;
+    swd_proc.seq_in_parity = swdptap_seq_in_parity;
+    swd_proc.seq_out = swdptap_seq_out;
+    swd_proc.seq_out_parity = swdptap_seq_out_parity;
+
+    /* Without an identified board every pin is PIN_NOT_CONNECTED; passing 0xFF to gpio_init would
+     * shift past the end of the GPIO registers. */
+    if (platform_board_is_identified() == false) {
+        gdb_out("Board not identified (unknown hardware revision straps): SWD is unavailable\n");
+        return;
+    }
+
     if (target_pins->tms_dir != PIN_NOT_CONNECTED) {
         gpio_init(target_pins->tms_dir);
         pio_gpio_init(TAP_PIO_SWD, target_pins->tms_dir);
-
-        tms_dir_mask = (1U << target_pins->tms_dir);
     }
 
     gpio_init(target_pins->tck);
@@ -562,10 +656,7 @@ void swdptap_init(void)
     pio_gpio_init(TAP_PIO_SWD, target_pins->tck);
     pio_gpio_init(TAP_PIO_SWD, target_pins->tms);
 
-    pio_sm_set_pindirs_with_mask(TAP_PIO_SWD, TAP_PIO_SM_SWD, tms_dir_mask | (1U << target_pins->tck),
-        tms_dir_mask | (1U << target_pins->tck) | (1U << target_pins->tms));
-    pio_sm_set_pins_with_mask(
-        TAP_PIO_SWD, TAP_PIO_SM_SWD, 0, tms_dir_mask | (1U << target_pins->tck) | (1U << target_pins->tms));
+    swdptap_set_pin_baseline(target_pins);
 
     pio_sm_config swd_program_config = pio_get_default_sm_config();
 
@@ -594,10 +685,9 @@ void swdptap_init(void)
     pio_add_program_at_offset(TAP_PIO_SWD, p_board_programs->swd_turnaround_float_to_drive,
         p_board_programs->swd_turnaround_float_to_drive->origin);
 
-    sm_config_set_set_pins(
-        &swd_program_config, target_pins->swd_pio_set_pin_base, target_pins->swd_pio_set_pin_count);
-    sm_config_set_sideset(&swd_program_config,
-        target_pins->swd_pio_sideset_pin_count + SWD_PIO_SIDESET_OPTIONAL_BIT, true, false);
+    sm_config_set_set_pins(&swd_program_config, target_pins->swd_pio_set_pin_base, target_pins->swd_pio_set_pin_count);
+    sm_config_set_sideset(
+        &swd_program_config, target_pins->swd_pio_sideset_pin_count + SWD_PIO_SIDESET_OPTIONAL_BIT, true, false);
     sm_config_set_sideset_pins(&swd_program_config, target_pins->swd_pio_sideset_pin_base);
     sm_config_set_in_pins(&swd_program_config, target_pins->tms);
     sm_config_set_out_pins(&swd_program_config, target_pins->tms, 1);
@@ -607,22 +697,22 @@ void swdptap_init(void)
         p_board_programs->swd_turnaround_float_to_drive->origin +
             p_board_programs->swd_turnaround_float_to_drive->length - 1);
 
+    tap_pio_set_restart_pc(TAP_PIO_SWD, TAP_PIO_SM_SWD, (uint32_t)p_board_programs->swd_start_prog->origin);
+    tap_pio_set_recover_hook(TAP_PIO_SWD, TAP_PIO_SM_SWD, swdptap_recover_hook);
+
     pio_sm_init(TAP_PIO_SWD, TAP_PIO_SM_SWD, p_board_programs->swd_start_prog->origin, &swd_program_config);
     pio_sm_set_enabled(TAP_PIO_SWD, TAP_PIO_SM_SWD, true);
 
     platform_max_frequency_set(saved_freq);
 
     tms_dir = SWDIO_STATUS_FLOAT;
-
-    swd_proc.seq_in = swdptap_seq_in;
-    swd_proc.seq_in_parity = swdptap_seq_in_parity;
-    swd_proc.seq_out = swdptap_seq_out;
-    swd_proc.seq_out_parity = swdptap_seq_out_parity;
+    s_swd_ready = true;
+    tap_pio_set_transport(TAP_PIO_TRANSPORT_SWD);
 }
 
 void swdptap_seq_out_buffer(const uint32_t *const tms_states, const size_t clock_cycles)
 {
-    if ((tms_states == NULL) || (clock_cycles == 0)) {
+    if ((!swdptap_is_ready()) || (tms_states == NULL) || (clock_cycles == 0)) {
         return;
     }
 
@@ -656,10 +746,15 @@ void swdptap_seq_out_buffer(const uint32_t *const tms_states, const size_t clock
 
         data_amount += data_count;
 
-        tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount);
-        tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+        const bool stalled = ((tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount)) &&
+            (tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD)));
 
         pio_sm_clear_fifos(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+
+        if (stalled == false) {
+            /* Recovered by the watchdog; the remaining commands would only time out too. */
+            break;
+        }
 
         issued_cycles += cmd_cycles;
     }
@@ -667,11 +762,23 @@ void swdptap_seq_out_buffer(const uint32_t *const tms_states, const size_t clock
 
 uint8_t swdtap_adiv5_write_no_check(const uint8_t request, const uint32_t data)
 {
+    if (!swdptap_is_ready()) {
+        return SWDP_ACK_NO_RESPONSE;
+    }
+
     uint32_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
     const uint8_t data_amount = swdtap_adiv5_prepare_pio_seq(pio_buffer, request, data, false, false);
 
-    tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount);
-    const uint8_t ack = SWD_ACK_FROM_FIFO_WORD(pio_sm_get_blocking(TAP_PIO_SWD, TAP_PIO_SM_SWD));
+    if (tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount) == false) {
+        return SWDP_ACK_NO_RESPONSE;
+    }
+
+    uint32_t ack_word = 0;
+    if (tap_pio_get_rx_timeout(TAP_PIO_SWD, TAP_PIO_SM_SWD, &ack_word) == false) {
+        return SWDP_ACK_NO_RESPONSE;
+    }
+
+    const uint8_t ack = SWD_ACK_FROM_FIFO_WORD(ack_word);
     tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
 
     pio_sm_clear_fifos(TAP_PIO_SWD, TAP_PIO_SM_SWD);
@@ -683,13 +790,28 @@ uint8_t swdtap_adiv5_read_no_check(const uint8_t request, uint32_t *data)
 {
     assert(data != NULL);
 
+    *data = 0;
+    if (!swdptap_is_ready()) {
+        return SWDP_ACK_NO_RESPONSE;
+    }
+
     uint32_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
     const uint8_t data_amount = swdtap_adiv5_prepare_pio_seq(pio_buffer, request, 0, true, false);
 
-    tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount);
-    const uint8_t ack = SWD_ACK_FROM_FIFO_WORD(pio_sm_get_blocking(TAP_PIO_SWD, TAP_PIO_SM_SWD));
-    *data = pio_sm_get_blocking(TAP_PIO_SWD, TAP_PIO_SM_SWD);
-    pio_sm_get_blocking(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+    if (tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount) == false) {
+        return SWDP_ACK_NO_RESPONSE;
+    }
+
+    uint32_t ack_word = 0;
+    uint32_t parity_word = 0;
+    if ((tap_pio_get_rx_timeout(TAP_PIO_SWD, TAP_PIO_SM_SWD, &ack_word) == false) ||
+        (tap_pio_get_rx_timeout(TAP_PIO_SWD, TAP_PIO_SM_SWD, data) == false) ||
+        (tap_pio_get_rx_timeout(TAP_PIO_SWD, TAP_PIO_SM_SWD, &parity_word) == false)) {
+        *data = 0;
+        return SWDP_ACK_NO_RESPONSE;
+    }
+
+    const uint8_t ack = SWD_ACK_FROM_FIFO_WORD(ack_word);
     tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
 
     pio_sm_clear_fifos(TAP_PIO_SWD, TAP_PIO_SM_SWD);
@@ -699,11 +821,23 @@ uint8_t swdtap_adiv5_read_no_check(const uint8_t request, uint32_t *data)
 
 uint8_t swdtap_adiv5_write_check(const uint8_t request, const uint32_t data)
 {
+    if (!swdptap_is_ready()) {
+        return SWDP_ACK_NO_RESPONSE;
+    }
+
     uint32_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
     const uint8_t data_amount = swdtap_adiv5_prepare_pio_seq(pio_buffer, request, data, false, true);
 
-    tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount);
-    const uint8_t ack = SWD_ACK_FROM_FIFO_WORD(pio_sm_get_blocking(TAP_PIO_SWD, TAP_PIO_SM_SWD));
+    if (tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount) == false) {
+        return SWDP_ACK_NO_RESPONSE;
+    }
+
+    uint32_t ack_word = 0;
+    if (tap_pio_get_rx_timeout(TAP_PIO_SWD, TAP_PIO_SM_SWD, &ack_word) == false) {
+        return SWDP_ACK_NO_RESPONSE;
+    }
+
+    const uint8_t ack = SWD_ACK_FROM_FIFO_WORD(ack_word);
     tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
 
     pio_sm_clear_fifos(TAP_PIO_SWD, TAP_PIO_SM_SWD);
@@ -720,16 +854,33 @@ uint8_t swdtap_adiv5_read_check(const uint8_t request, uint32_t *data, bool *par
         *parity = false;
     }
 
+    if (!swdptap_is_ready()) {
+        return SWDP_ACK_NO_RESPONSE;
+    }
+
     uint32_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
     const uint8_t data_amount = swdtap_adiv5_prepare_pio_seq(pio_buffer, request, 0, true, true);
 
-    tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount);
-    const uint8_t ack = SWD_ACK_FROM_FIFO_WORD(pio_sm_get_blocking(TAP_PIO_SWD, TAP_PIO_SM_SWD));
+    if (tap_pio_dma_send_uint32(TAP_PIO_SWD, TAP_PIO_SM_SWD, pio_buffer, data_amount) == false) {
+        return SWDP_ACK_NO_RESPONSE;
+    }
+
+    uint32_t ack_word = 0;
+    if (tap_pio_get_rx_timeout(TAP_PIO_SWD, TAP_PIO_SM_SWD, &ack_word) == false) {
+        return SWDP_ACK_NO_RESPONSE;
+    }
+
+    const uint8_t ack = SWD_ACK_FROM_FIFO_WORD(ack_word);
 
     if (ack == SWDP_ACK_OK) {
-        *data = pio_sm_get_blocking(TAP_PIO_SWD, TAP_PIO_SM_SWD);
-        const bool parity_value =
-            (pio_sm_get_blocking(TAP_PIO_SWD, TAP_PIO_SM_SWD) != 0) == (calculate_odd_parity(*data) != 0);
+        uint32_t parity_word = 0;
+        if ((tap_pio_get_rx_timeout(TAP_PIO_SWD, TAP_PIO_SM_SWD, data) == false) ||
+            (tap_pio_get_rx_timeout(TAP_PIO_SWD, TAP_PIO_SM_SWD, &parity_word) == false)) {
+            *data = 0;
+            return SWDP_ACK_NO_RESPONSE;
+        }
+
+        const bool parity_value = ((parity_word != 0) == (calculate_odd_parity(*data) != 0));
         if (parity != NULL) {
             *parity = parity_value;
         }

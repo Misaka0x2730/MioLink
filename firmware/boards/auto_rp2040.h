@@ -60,7 +60,7 @@ pico_board_cmake_set(PICO_CYW43_SUPPORTED, 1)
 #define CYW43_WL_GPIO_COUNT            (3)  /**< Number of CYW43-managed virtual GPIOs. */
 #define CYW43_WL_GPIO_LED_PIN          (0)  /**< CYW43 virtual GPIO that drives the on-board LED. */
 
-#define PICO_VSYS_PIN                  (29) /**< GPIO wired to VSYS divider on Pico/Pico W */
+#define PICO_VSYS_PIN (29) /**< GPIO wired to VSYS divider on Pico/Pico W */
 
 #define PICO_W_DETECT_CYW43_CS_PIN (CYW43_DEFAULT_PIN_WL_CS) /**< GPIO sampled to discriminate Pico vs Pico W. */
 

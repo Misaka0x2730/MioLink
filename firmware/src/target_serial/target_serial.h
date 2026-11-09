@@ -31,6 +31,7 @@
 #include "hardware/uart.h"
 
 #include "usb_cdc.h"
+#include "uart_bridge.h"
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -103,6 +104,42 @@ void target_serial_use_uart_on_tdi_tdo(const bool new_state);
 bool target_serial_uart_on_tdi_tdo_is_used(void);
 
 /**
+ * \brief Whether target serial is bound to the TDI/TDO UART right now.
+ *
+ * Differs from \ref target_serial_uart_on_tdi_tdo_is_used while JTAG or SWO holds TDI/TDO, or
+ * until the serial task has performed the switch. Lock-free snapshot, for status output only.
+ *
+ * \return \c true when the bridge context currently drives the TDI/TDO UART.
+ */
+bool target_serial_uart_on_tdi_tdo_is_active(void);
+
+/**
+ * \brief Snapshot the target-serial UART receive error counters.
+ *
+ * \param[out] errors Receives the overrun and break/parity/framing error counts since boot.
+ */
+void target_serial_get_rx_errors(uart_bridge_rx_errors_t *errors);
+
+/**
+ * \brief Bytes lost on the way to the target-serial CDC because its IN FIFO was full.
+ *
+ * Counts every writer of that CDC (UART bridge, decoded SWO, BMP debug output). Output discarded while the host keeps
+ * the port closed is not counted, since nobody is listening then. Lock-free snapshot, for diagnostics.
+ *
+ * \return Cumulative byte count since boot.
+ */
+uint32_t target_serial_get_usb_dropped(void);
+
+/**
+ * \brief Ask the serial task to re-read host bytes queued in the target-serial CDC.
+ *
+ * Used by consumers that left data in the CDC FIFO for back-pressure (RTT down-channel) once
+ * they have room again; TinyUSB raises no new RX callback while the FIFO stays full.
+ * Safe from any task on any core.
+ */
+void target_serial_request_usb_rx_poll(void);
+
+/**
  * \brief Surrender the TDI/TDO UART so that the JTAG TAP can repurpose the pins.
  *
  * Asserts a sticky lockout that suppresses the user-visible UART-on-TDI/TDO selection until
@@ -124,7 +161,25 @@ void target_serial_tap_acquire_tdi_tdo(void);
 void target_serial_tap_release_tdi_tdo(void);
 
 /**
- * \brief Start FreeRTOS task(s) and DMA for USB↔UART bridging.
+ * \brief Whether the JTAG TAP currently holds the TDI/TDO pins.
+ *
+ * Lets the SWO module refuse to claim the shared UART while JTAG owns those pins, instead of
+ * silently reconfiguring TDO and breaking the scan.
+ *
+ * \return \c true while \ref target_serial_tap_acquire_tdi_tdo is in effect.
+ */
+bool target_serial_tap_holds_tdi_tdo(void);
+
+/**
+ * \brief Wake the target-serial task so it re-evaluates which UART it should own.
+ *
+ * Called after another module gives the shared UART back (\c swo_deinit); without it the binding
+ * is only restored on the next USB event.
+ */
+void target_serial_request_rebind(void);
+
+/**
+ * \brief Start FreeRTOS task(s) and DMA for USB<->UART bridging.
  */
 void target_serial_init(void);
 

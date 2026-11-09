@@ -67,6 +67,13 @@ SECTIONS
         /* bit of a hack right now to exclude all floating point and time critical (e.g. memset, memcpy) code from
          * FLASH ... we will include any thing excluded here in .data below by default */
         *(.init)
+        /* Pico W support is cold code (LED only): keep it in flash instead of the RAM copy. */
+        *pico-sdk/src/rp2_common/pico_cyw43_arch/*.c.o*(.text*)
+        *pico-sdk/src/rp2_common/pico_cyw43_driver/*.c.o*(.text*)
+        *pico-sdk/src/rp2_common/pico_async_context/*.c.o*(.text*)
+        /* Everything listed below runs from RAM. Cold local code (board detection, monitor commands, USB descriptors,
+         * morse, serial number) stays in flash, and so do the task paths of uart_bridge, whose ISR paths carry
+         * __not_in_flash_func. */
         *(EXCLUDE_FILE(*libgcc.a:
                        *libg.a:
                        *tinyusb/src/*.c.o*
@@ -83,12 +90,16 @@ SECTIONS
                        *blackmagic/src/target/target_flash.c.o*
                        *blackmagic/src/target/riscv_adi_dtm.c.o*
                        *blackmagic/src/target/riscv_jtag_dtm.c.o*
-                       *bmp_platform/*.c.o*
-                       *bmp_general/*.c.o*
+                       *bmp_platform/platform.c.o*
+                       *bmp_platform/platform_timing.c.o*
+                       *bmp_platform/platform_vtref.c.o*
+                       *bmp_general/adiv5_swd.c.o*
+                       *bmp_general/adiv5_jtag.c.o*
+                       *bmp_general/crc32.c.o*
+                       *bmp_general/gdb_if.c.o*
                        *bmp_rtt_swo/*.c.o*
                        *bmp_tap/*.c.o*
                        *target_serial/*.c.o*
-                       *usb/*.c.o*
                        *src/main.c.o*) .text*)
         *(.fini)
         /* Pull all c'tors into .text */
@@ -110,6 +121,9 @@ SECTIONS
 
     .rodata : {
         *cyw43-driver/*.c.o*(.rodata*)
+        *pico-sdk/src/rp2_common/pico_cyw43_arch/*.c.o*(.rodata*)
+        *pico-sdk/src/rp2_common/pico_cyw43_driver/*.c.o*(.rodata*)
+        *pico-sdk/src/rp2_common/pico_async_context/*.c.o*(.rodata*)
         *(EXCLUDE_FILE(*libgcc.a:
                        *libg.a:
                        *tinyusb/src/*.c.o*
@@ -126,12 +140,16 @@ SECTIONS
                        *blackmagic/src/target/target_flash.c.o*
                        *blackmagic/src/target/riscv_adi_dtm.c.o*
                        *blackmagic/src/target/riscv_jtag_dtm.c.o*
-                       *bmp_platform/*.c.o*
-                       *bmp_general/*.c.o*
+                       *bmp_platform/platform.c.o*
+                       *bmp_platform/platform_timing.c.o*
+                       *bmp_platform/platform_vtref.c.o*
+                       *bmp_general/adiv5_swd.c.o*
+                       *bmp_general/adiv5_jtag.c.o*
+                       *bmp_general/crc32.c.o*
+                       *bmp_general/gdb_if.c.o*
                        *bmp_rtt_swo/*.c.o*
                        *bmp_tap/*.c.o*
                        *target_serial/*.c.o*
-                       *usb/*.c.o*
                        *src/main.c.o*) .rodata*)
         . = ALIGN(4);
         *(SORT_BY_ALIGNMENT(SORT_BY_NAME(.flashdata*)))
@@ -288,6 +306,10 @@ SECTIONS
 
     /* Check if data + heap + stack exceeds RAM limit */
     ASSERT(__StackLimit >= __HeapLimit, "region RAM overflowed")
+
+    /* Black Magic allocates targets, APs and the flash write buffer from the newlib heap that grows from
+       __end__ towards __StackLimit; fail the link instead of discovering the shortage as an OOM on a target. */
+    ASSERT(__StackLimit - __end__ >= 8K, "newlib heap headroom below 8 KiB, trim RAM users first")
 
     ASSERT( __binary_info_header_end - __logical_binary_start <= 256, "Binary info must be in first 256 bytes of the binary")
     /* todo assert on extra code */

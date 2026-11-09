@@ -23,11 +23,11 @@
  *
  * The board header uses pico_board_cmake_set / pico_board_cmake_set_default markers that
  * carry meaning only for the Pico SDK's CMake board scanner; in C they must compile to no-ops.
- * pico.h would define them as empty for us, but it also pulls in pico/platform.h →
+ * pico.h would define them as empty for us, but it also pulls in pico/platform.h ->
  * addressmap.h, which defines symbols like SRAM_BASE that clash with Black Magic target
  * headers (efm32, gd32, ...). Including pico/config_autogen.h directly, with the markers
  * stubbed locally, gives us only the active board header plus a CMSIS exception-rename
- * helper — no addressmap.h.
+ * helper - no addressmap.h.
  *
  * If pico.h is later included in the same translation unit (or any other), its identical
  * empty definitions of the same markers are allowed redefinitions (same body), so there is

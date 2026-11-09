@@ -60,7 +60,7 @@ static inline void dma_ex_claim_channel_if_unclaimed(int *const dma_channel)
 /**
  * \brief Pointer to \c CHx_AL2_WRITE_ADDR_TRIG (write to start or reload chained write).
  *
- * \param[in] dma_channel DMA channel index (\c 0 … \c NUM_DMA_CHANNELS-1).
+ * \param[in] dma_channel DMA channel index (\c 0 ... \c NUM_DMA_CHANNELS-1).
  * \return Pointer to the channel's \c AL2_WRITE_ADDR_TRIG register, suitable as a DMA write endpoint.
  */
 static inline void *dma_ex_get_al2_write_addr_trig(const uint32_t dma_channel)
@@ -72,7 +72,7 @@ static inline void *dma_ex_get_al2_write_addr_trig(const uint32_t dma_channel)
 /**
  * \brief Remaining transfer count for \a dma_channel (\c TRANS_COUNT).
  *
- * \param[in] dma_channel DMA channel index (\c 0 … \c NUM_DMA_CHANNELS-1).
+ * \param[in] dma_channel DMA channel index (\c 0 ... \c NUM_DMA_CHANNELS-1).
  * \return Number of transfers still pending on the channel.
  */
 static inline uint32_t dma_ex_get_trans_count(const uint32_t dma_channel)
@@ -109,7 +109,7 @@ static inline void dma_ex_set_channel_enabled(const uint32_t dma_channel, const 
  * completion flag cannot fire once the IRQ is re-enabled.
  *
  * \param[in] dma_channel Channel index.
- * \param[in] irq_index   IRQ line index in the range \c 0 … \c NUM_DMA_IRQS-1
+ * \param[in] irq_index   IRQ line index in the range \c 0 ... \c NUM_DMA_IRQS-1
  *                    (\c 0 for \c DMA_IRQ_0, \c 1 for \c DMA_IRQ_1).
  */
 static inline void dma_ex_channel_abort_and_disable_irq(const uint32_t dma_channel, const uint irq_index)

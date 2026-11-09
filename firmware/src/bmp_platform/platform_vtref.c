@@ -157,23 +157,27 @@ void platform_vtref_init(void)
             /* Pace transfers based on availability of ADC samples */
             channel_config_set_dreq(&adc_dma_config, DREQ_ADC);
 
-            dma_channel_configure(adc_target_voltage_dma_chan, &adc_dma_config,
-                adc_target_voltage_buf,         /* dst */
-                &adc_hw->fifo,                  /* src */
+            dma_channel_configure(adc_target_voltage_dma_chan, &adc_dma_config, adc_target_voltage_buf, /* dst */
+                &adc_hw->fifo,                                                                          /* src */
                 sizeof(adc_target_voltage_buf), /* transfer count */
                 true                            /* start immediately */
             );
 
             dma_channel_acknowledge_irq1((uint)adc_target_voltage_dma_chan);
+            /* The NVIC line itself was armed on core 0 by platform_vtref_irq_init; enabling the
+             * channel here only routes this channel's completion onto it. */
             dma_irqn_set_channel_enabled(1, (uint)adc_target_voltage_dma_chan, true);
-
-            irq_add_shared_handler(
-                DMA_IRQ_1, adc_target_voltage_dma_handler, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
-            irq_set_enabled(DMA_IRQ_1, true);
 
             adc_run(true);
         }
     }
+}
+
+void platform_vtref_irq_init(void)
+{
+    /* Safe to arm before the channel exists: the handler returns while the channel is unclaimed. */
+    irq_add_shared_handler(DMA_IRQ_1, adc_target_voltage_dma_handler, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
+    irq_set_enabled(DMA_IRQ_1, true);
 }
 
 #if defined(PLATFORM_HAS_POWER_SWITCH)
@@ -220,6 +224,12 @@ bool platform_target_set_power(const bool power)
     }
 
     gpio_put(p_vtref_info->enable_pin, power);
+
+    /* Re-enabling power is the user's acknowledgement of a previous fault pattern. */
+    if (power) {
+        platform_tpwr_error_clear();
+    }
+
     return true;
 }
 #endif /* PLATFORM_HAS_POWER_SWITCH */
@@ -227,7 +237,7 @@ bool platform_target_set_power(const bool power)
 /**
  * \brief Latest averaged target voltage in units of 100 mV.
  *
- * \return Voltage in 100 mV units (e.g. \c 33 ≈ 3.3 V).
+ * \return Voltage in 100 mV units (e.g. \c 33 ~ 3.3 V).
  */
 uint32_t platform_target_voltage_sense(void)
 {

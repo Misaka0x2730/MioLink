@@ -109,8 +109,7 @@ void gdb_if_putchar(const char character, const bool flush)
     if ((flush) || (gdb_to_usb.count == sizeof(gdb_to_usb.buf))) {
         /* Refuse to send if USB isn't configured, and
          * don't bother if nobody's listening */
-        if ((usb_get_config() != USB_CONFIG_STATE_CONFIGURED) ||
-            (gdb_serial_get_dtr() == USB_CDC_DTR_DEASSERTED)) {
+        if ((usb_get_config() != USB_CONFIG_STATE_CONFIGURED) || (gdb_serial_get_dtr() == USB_CDC_DTR_DEASSERTED)) {
             gdb_to_usb.count = 0;
             return;
         }
@@ -119,8 +118,7 @@ void gdb_if_putchar(const char character, const bool flush)
         while (gdb_to_usb.count > 0) {
             /* Host may close the CDC mid-transmission; re-check on each iteration so the task
              * does not spin forever waiting for FIFO space that will never be drained. */
-            if ((usb_get_config() != USB_CONFIG_STATE_CONFIGURED) ||
-                (gdb_serial_get_dtr() == USB_CDC_DTR_DEASSERTED)) {
+            if ((usb_get_config() != USB_CONFIG_STATE_CONFIGURED) || (gdb_serial_get_dtr() == USB_CDC_DTR_DEASSERTED)) {
                 gdb_to_usb.count = 0;
                 return;
             }
@@ -130,7 +128,7 @@ void gdb_if_putchar(const char character, const bool flush)
 
             if (bytes_to_write == 0) {
                 /* Nothing can be written right now, wait a bit */
-                vTaskDelay(pdMS_TO_TICKS(GDB_IF_TX_WAIT_MS));
+                vTaskDelay(PLATFORM_MS_TO_TICKS(GDB_IF_TX_WAIT_MS));
             } else {
                 const uint32_t written_bytes = tud_cdc_n_write(USB_CDC_GDB, gdb_to_usb.buf + buf_pos, bytes_to_write);
                 buf_pos += written_bytes;
@@ -159,7 +157,7 @@ char gdb_if_getchar(void)
         }
 
         if (usb_get_config() != USB_CONFIG_STATE_CONFIGURED) {
-            vTaskDelay(pdMS_TO_TICKS(GDB_IF_UNCONFIGURED_WAIT_MS));
+            vTaskDelay(PLATFORM_MS_TO_TICKS(GDB_IF_UNCONFIGURED_WAIT_MS));
             continue;
         }
 
@@ -225,7 +223,12 @@ char gdb_if_getchar_to(const uint32_t timeout)
             break;
         }
 
-        if (xTaskNotifyWait(0, UINT32_MAX, &notification_value, pdMS_TO_TICKS(timeout_left)) != pdFALSE) {
+        if (xTaskNotifyWait(0, UINT32_MAX, &notification_value, PLATFORM_MS_TO_TICKS(timeout_left)) != pdFALSE) {
+            /* Same end-of-stream answer as on entry, without waiting out the whole timeout. */
+            if ((notification_value & USB_CDC_NOTIF_LINE_STATE_UPDATE) &&
+                (gdb_serial_get_dtr() != USB_CDC_DTR_ASSERTED)) {
+                return '\x04';
+            }
             if (notification_value & USB_CDC_NOTIF_USB_RX_AVAILABLE) {
                 usb_to_gdb.count = tud_cdc_n_read(USB_CDC_GDB, usb_to_gdb.buf, sizeof(usb_to_gdb.buf));
                 if (usb_to_gdb.count > 0) {

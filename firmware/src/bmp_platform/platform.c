@@ -29,10 +29,12 @@
 
 #include "hardware/gpio.h"
 #include "hardware/timer.h"
+#include "hardware/watchdog.h"
 #include "pico/bootrom.h"
 
 #if defined(PICO_CYW43_SUPPORTED)
 #include "pico/cyw43_arch.h"
+#include "pico/async_context.h"
 #endif
 
 #include "platform.h"
@@ -41,7 +43,34 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
+#include "tap_pio.h"
+#include "morse.h"
 #include "serialno.h"
+
+/**********************************************************************************************************************
+ * Private Functions Prototypes
+ **********************************************************************************************************************/
+
+#if defined(PICO_CYW43_SUPPORTED)
+/**
+ * \brief async_context worker body: applies the last requested Pico W LED state from the CYW43 task.
+ *
+ * \param[in] context Owning async context (unused).
+ * \param[in] worker  Worker descriptor (unused).
+ */
+static void platform_wifi_led_worker_fn(async_context_t *context, async_when_pending_worker_t *worker);
+
+/**
+ * \brief Queue a Pico W LED change without blocking the caller.
+ *
+ * \c cyw43_arch_gpio_put is an SPI transaction under the CYW43 lock; the GDB task toggles the
+ * idle LED twice per packet and the timer task toggles it while running, so the state is only
+ * recorded here and applied later by \ref platform_wifi_led_worker_fn in the CYW43 task.
+ *
+ * \param[in] state Requested LED level.
+ */
+static void platform_wifi_led_request(bool state);
+#endif
 
 /**********************************************************************************************************************
  * Private Data
@@ -49,26 +78,104 @@
 
 static bool idle_state = false; /**< Cached idle-LED state used to drive Pico W virtual LED through CYW43. */
 
+/**
+ * \brief Per-writer serial activity; see \ref platform_set_serial_activity.
+ */
+static volatile bool s_serial_activity[PLATFORM_SERIAL_SOURCE_COUNT] = {false};
+
+#if defined(PICO_CYW43_SUPPORTED)
+static volatile bool s_wifi_led_state = false; /**< Last LED level requested for the Pico W CYW43 LED. */
+
+/**
+ * \brief "When pending" worker that applies \ref s_wifi_led_state; registered once in \ref platform_init.
+ */
+static async_when_pending_worker_t s_wifi_led_worker = {.do_work = platform_wifi_led_worker_fn};
+#endif
+
+/**********************************************************************************************************************
+ * Private Functions
+ **********************************************************************************************************************/
+
+#if defined(PICO_CYW43_SUPPORTED)
+static void platform_wifi_led_worker_fn(async_context_t *context, async_when_pending_worker_t *worker)
+{
+    (void)context;
+    (void)worker;
+
+    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, s_wifi_led_state);
+}
+
+static void platform_wifi_led_request(const bool state)
+{
+    s_wifi_led_state = state;
+
+    async_context_t *const context = cyw43_arch_async_context();
+    if ((context != NULL) && (platform_cyw43_is_ready())) {
+        async_context_set_work_pending(context, &s_wifi_led_worker);
+    }
+}
+#endif
+
 /**********************************************************************************************************************
  * Public Functions
  **********************************************************************************************************************/
 
 /**
- * \brief FreeRTOS stack-overflow hook: triggers a hard assert.
+ * \brief Pico SDK panic replacement (\c PICO_PANIC_FUNCTION): breaks under a debugger in Debug, reboots in Release.
+ *
+ * The probe has no console for the message, and a stopped core leaves USB enumerated on a dead probe with core 0 still
+ * feeding the watchdog, so a Release build resets the whole chip right away.
+ *
+ * \param[in] fmt printf-style message (unused).
+ */
+void __attribute__((noreturn)) miolink_panic(const char *fmt, ...)
+{
+    (void)fmt;
+
+#if ENABLE_DEBUG == 1
+    __breakpoint();
+#else
+    watchdog_reboot(0, 0, 0);
+#endif
+
+    while (1) {
+        tight_loop_contents();
+    }
+}
+
+/**
+ * \brief HardFault handler: sends faults on either core, including the \c configASSERT trap, to \ref miolink_panic.
+ *
+ * Replaces the SDK default, a bare \c bkpt that locks the faulting core up: on core 1 that would leave the GDB task
+ * dead while the timer task on core 0 keeps feeding the watchdog.
+ */
+void isr_hardfault(void)
+{
+    miolink_panic(NULL);
+}
+
+/**
+ * \brief FreeRTOS stack-overflow hook: stops the firmware through \c panic.
+ *
+ * Deliberately a \c panic and not an \c assert: Release builds compile \c assert out, and a
+ * task that overflowed its stack has already corrupted memory, so continuing is never safe.
  *
  * \param[in] pxTask     Handle of the offending task (unused).
- * \param[in] pcTaskName Name of the offending task (unused).
+ * \param[in] pcTaskName Name of the offending task.
  */
 void vApplicationStackOverflowHook(TaskHandle_t pxTask, char *pcTaskName)
 {
-    (void)pcTaskName;
     (void)pxTask;
 
-    /* Run time stack overflow checking is performed if
-    configCHECK_FOR_STACK_OVERFLOW is defined to 1 or 2.  This hook
-    function is called if a stack overflow is detected. */
+    panic("Stack overflow in task %s", pcTaskName);
+}
 
-    assert(false);
+/**
+ * \brief FreeRTOS malloc-failed hook: stops the firmware through \c panic instead of letting a NULL handle propagate.
+ */
+void vApplicationMallocFailedHook(void)
+{
+    panic("FreeRTOS heap exhausted");
 }
 
 void platform_set_idle_state(const bool state)
@@ -81,7 +188,7 @@ void platform_set_idle_state(const bool state)
 #if defined(PICO_CYW43_SUPPORTED)
         else if (platform_hwtype() == PLATFORM_DEVICE_TYPE_PICO_W) {
             if (idle_state != state) {
-                cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, state);
+                platform_wifi_led_request(state);
             }
         }
 #endif
@@ -101,7 +208,7 @@ void platform_toggle_idle_state(void)
         }
 #if defined(PICO_CYW43_SUPPORTED)
         else if (platform_hwtype() == PLATFORM_DEVICE_TYPE_PICO_W) {
-            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, idle_state);
+            platform_wifi_led_request(idle_state);
         }
 #endif
     }
@@ -116,12 +223,23 @@ void platform_set_error_state(const bool state)
     }
 }
 
-void platform_set_serial_state(const bool state)
+void platform_set_serial_activity(const platform_serial_source_t source, const bool state)
 {
+    if (source >= PLATFORM_SERIAL_SOURCE_COUNT) {
+        return;
+    }
+
+    s_serial_activity[source] = state;
+
+    bool any_active = false;
+    for (size_t i = 0; i < PLATFORM_SERIAL_SOURCE_COUNT; i++) {
+        any_active = ((any_active) || (s_serial_activity[i]));
+    }
+
     const platform_led_pins_t *p_pins = platform_get_led_pins();
 
     if ((p_pins != NULL) && (p_pins->ser != PIN_NOT_CONNECTED)) {
-        gpio_put(p_pins->ser, state);
+        gpio_put(p_pins->ser, any_active);
     }
 }
 
@@ -130,11 +248,28 @@ void platform_set_serial_state(const bool state)
  */
 void platform_init(void)
 {
+    /* Reserve the TAP's PIO block before any other PIO user (CYW43 on Pico W) picks a machine. */
+    tap_pio_claim_block(TAP_PIO_SWD);
+    tap_pio_claim_block(TAP_PIO_JTAG);
+
     platform_update_hwtype();
     assert(platform_hwtype() != PLATFORM_DEVICE_TYPE_NOT_SET);
 
+#if defined(PICO_CYW43_SUPPORTED)
+    if ((platform_hwtype() == PLATFORM_DEVICE_TYPE_PICO_W) && (platform_cyw43_is_ready())) {
+        async_context_add_when_pending_worker(cyw43_arch_async_context(), &s_wifi_led_worker);
+    }
+#endif
+
     platform_make_board_ident();
     read_serial_number();
+
+    /* An unidentified board keeps running so USB and the monitor commands stay reachable for
+     * diagnosis, but every pin reads as PIN_NOT_CONNECTED, so nothing below drives a GPIO. The
+     * pattern is sticky: USB state changes only replace the "NO USB HOST." message. */
+    if (platform_board_is_identified() == false) {
+        morse("UNKNOWN HARDWARE", true);
+    }
 
     const platform_led_pins_t *led_pins = platform_get_led_pins();
     assert(led_pins != NULL);
@@ -297,6 +432,12 @@ void tud_dfu_runtime_reboot_to_dfu_cb(void)
             pin_mask |= (1UL << p_pins->err);
         }
     }
+
+    /* The bootrom reboots through the watchdog after a short delay, and BOOTSEL must survive a long UF2 copy, so the
+     * application timer must not feed it again: masking this core keeps the timer task, pinned here, off the CPU. */
+    taskENTER_CRITICAL();
+    watchdog_disable();
+
     /* Error pin is used as boot activity pin, enable all boot modes */
     reset_usb_boot(pin_mask, 0);
 }

@@ -75,7 +75,7 @@ static TaskHandle_t gdb_task = NULL; /**< Handle of the GDB worker task. */
 static void bmp_poll_loop(void);
 
 /**
- * \brief GDB worker task entry — initialises USB/serial/SWO subsystems and loops over the protocol.
+ * \brief GDB worker task entry - initialises USB/serial/SWO subsystems and loops over the protocol.
  *
  * \param[in] params Unused FreeRTOS task parameter.
  */
@@ -124,8 +124,8 @@ _Noreturn static void gdb_thread(void *params)
 
     vTaskSuspendAll();
 
-    usb_cdc_register_listener(USB_CDC_GDB, xTaskGetCurrentTaskHandle(),
-        USB_CDC_NOTIF_USB_RX_AVAILABLE | USB_CDC_NOTIF_LINE_STATE_UPDATE);
+    usb_cdc_register_listener(
+        USB_CDC_GDB, xTaskGetCurrentTaskHandle(), USB_CDC_NOTIF_USB_RX_AVAILABLE | USB_CDC_NOTIF_LINE_STATE_UPDATE);
 
     blackmagic_usb_init();
     target_serial_init();
@@ -155,8 +155,10 @@ _Noreturn static void gdb_thread(void *params)
 
 /**
  * \brief Firmware entry point. Brings up debug aids, creates the GDB task, and starts the scheduler.
+ *
+ * \return Never returns in practice; \c 0 only to satisfy the hosted \c main signature.
  */
-void main(void)
+int main(void)
 {
 #if defined(ENABLE_SEGGER_RTT)
     SEGGER_RTT_Init();
@@ -175,6 +177,9 @@ void main(void)
      * its SWD/JTAG PIO timing. */
     uart_bridge_common_init();
 
+    /* Same per-core NVIC rule as above for the VTref monitor's DMA_IRQ_1. */
+    platform_vtref_irq_init();
+
 #if configUSE_CORE_AFFINITY
     const BaseType_t result = xTaskCreateAffinitySet(
         gdb_thread, "target_gdb", GDB_TASK_STACK_SIZE, NULL, GDB_TASK_PRIORITY, GDB_TASK_CORE_AFFINITY, &gdb_task);
@@ -183,9 +188,12 @@ void main(void)
         xTaskCreate(gdb_thread, "target_gdb", GDB_TASK_STACK_SIZE, NULL, GDB_TASK_PRIORITY, &gdb_task);
 #endif
 
-    assert(result == pdPASS);
+    if (result != pdPASS) {
+        panic("main: GDB task create");
+    }
 
     vTaskStartScheduler();
 
-    assert(false);
+    panic("main: scheduler returned");
+    return 0;
 }

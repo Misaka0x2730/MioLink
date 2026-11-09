@@ -51,8 +51,8 @@
 #define TRACESWO_UART_RX_INT_FIFO_LEVEL \
     (UART_BRIDGE_DEFAULT_RX_INT_FIFO_LEVEL) /**< UART RX FIFO trigger level used in IRQ mode. */
 
-#define TRACESWO_RX_DMA_TOTAL_BUFFERS_SIZE (16 * 1024) /**< Total RX DMA staging area, in bytes. */
-#define TRACESWO_RX_DMA_NUMBER_OF_BUFFERS  (32)        /**< Number of DMA ring buffers. */
+#define TRACESWO_RX_DMA_TOTAL_BUFFERS_SIZE (8 * 1024) /**< Total RX DMA staging area, in bytes. */
+#define TRACESWO_RX_DMA_NUMBER_OF_BUFFERS  (32)       /**< Number of DMA ring buffers. */
 #define TRACESWO_RX_DMA_BUFFER_SIZE \
     (TRACESWO_RX_DMA_TOTAL_BUFFERS_SIZE / TRACESWO_RX_DMA_NUMBER_OF_BUFFERS) /**< Single DMA buffer size, in bytes. */
 
@@ -68,7 +68,7 @@
 /** Lower bound on DMA RX timeout, in ms. */
 #define TRACESWO_RX_DMA_MIN_TIMEOUT (UART_BRIDGE_DEFAULT_RX_DMA_MIN_TIMEOUT_MS)
 /** Upper bound on DMA RX timeout, in ms. */
-#define TRACESWO_RX_DMA_MAX_TIMEOUT (UART_BRIDGE_DEFAULT_RX_DMA_MAX_TIMEOUT_MS)
+#define TRACESWO_RX_DMA_MAX_TIMEOUT      (UART_BRIDGE_DEFAULT_RX_DMA_MAX_TIMEOUT_MS)
 #define TRACESWO_TASK_NOTIFY_WAIT_PERIOD (portMAX_DELAY) /**< Notification wait period for the trace task. */
 
 #define TRACESWO_VENDOR_INTERFACE (0) /**< TinyUSB vendor interface index used to stream SWO bytes. */
@@ -110,6 +110,13 @@ static uart_bridge_ctx_t s_trace_ctx = {0}; /**< UART-bridge context for the SWO
 
 static bool traceswo_decoding = false;    /**< When \c true, decode ITM stream instead of raw forwarding. */
 static TaskHandle_t traceswo_task = NULL; /**< Handle of the SWO worker task. */
+
+static volatile uint32_t s_usb_dropped_bytes = 0; /**< Raw SWO bytes truncated because the vendor FIFO was full. */
+
+/**
+ * \brief Set when the raw SWO sink was refused by a full vendor IN FIFO; cleared when the next IN packet leaves.
+ */
+static volatile bool s_usb_tx_stalled = false;
 
 /**
  * \brief Active SWO mode after the last \c swo_init / \c swo_deinit.
@@ -217,6 +224,7 @@ static const uart_bridge_config_t s_trace_cfg = {
     /* SWO is intentionally non-evictable: a cooperative claim from another channel
      * must fail until \c swo_deinit releases the UART explicitly. */
     .on_release_request = NULL,
+    .claim_allowed = NULL,
     .bindings = s_trace_bindings,
     .bindings_count = TRACE_BINDING_COUNT,
     .timer_name = "TRACE_RX_TIMEOUT",
@@ -229,7 +237,7 @@ static const uart_bridge_config_t s_trace_cfg = {
 
 static void traceswo_update_led(void)
 {
-    platform_set_serial_state(s_trace_ctx.rx_ongoing);
+    platform_set_serial_activity(PLATFORM_SERIAL_SOURCE_SWO, s_trace_ctx.rx_ongoing);
 }
 
 static bool traceswo_send_to_usb(uint8_t *data, const size_t len, const bool flush, const bool allow_drop_buffer)
@@ -240,6 +248,7 @@ static bool traceswo_send_to_usb(uint8_t *data, const size_t len, const bool flu
     if (write_available < len) {
         if (allow_drop_buffer) {
             tud_vendor_n_write(TRACESWO_VENDOR_INTERFACE, data, write_available);
+            s_usb_dropped_bytes += (uint32_t)(len - write_available);
             result = true;
         }
     } else {
@@ -259,7 +268,7 @@ static uart_bridge_sink_result_e trace_sink(
     (void)ctx;
 
     if (traceswo_decoding) {
-        if (traceswo_decode(data, (uint16_t)len, flush, allow_drop)) {
+        if (traceswo_decode(data, len, flush, allow_drop)) {
             return UART_BRIDGE_SINK_OK;
         }
         return UART_BRIDGE_SINK_RETRY;
@@ -268,6 +277,7 @@ static uart_bridge_sink_result_e trace_sink(
     if (traceswo_send_to_usb(data, len, flush, allow_drop)) {
         return UART_BRIDGE_SINK_OK;
     }
+    s_usb_tx_stalled = true;
     return UART_BRIDGE_SINK_STALL;
 }
 
@@ -294,10 +304,12 @@ static void traceswo_thread(void *params)
                 }
             }
 
-            if ((notification_value & USB_CDC_NOTIF_SERIAL_RX_TIMEOUT) && (s_trace_ctx.rx_ongoing != false)) {
+            if (notification_value & USB_CDC_NOTIF_SERIAL_RX_TIMEOUT) {
+                /* INT mode: see target_serial_thread; the finish must run even when
+                 * rx_ongoing is still false, otherwise the timeout IRQ stays masked. */
                 if (s_trace_ctx.rx_use_dma == false) {
                     uart_bridge_rx_int_finish(&s_trace_ctx);
-                } else {
+                } else if (s_trace_ctx.rx_ongoing != false) {
                     uart_bridge_rx_dma_finish_receiving(&s_trace_ctx);
                 }
             }
@@ -319,12 +331,12 @@ void swo_init(swo_coding_e swo_mode, uint32_t baudrate, uint32_t itm_stream_bitm
      * previously this path silently evicted that UART instead. Checked before swo_deinit so a
      * rejected request leaves a running SWO session untouched. */
     if (target_serial_tap_holds_tdi_tdo()) {
-        gdb_out("TDI and TDO are in use by JTAG; switch to SWD before enabling TRACESWO!\n");
+        gdb_out("SWO not enabled: TDI and TDO are in use by JTAG, switch to SWD first!\n");
         return;
     }
 
     if (target_serial_uart_on_tdi_tdo_is_used()) {
-        gdb_out("You should disable UART on TDI and TDO before activating TRACESWO!\n");
+        gdb_out("SWO not enabled: disable UART on TDI and TDO first (monitor uart_on_tdi_tdo disable)!\n");
         return;
     }
 
@@ -332,6 +344,9 @@ void swo_init(swo_coding_e swo_mode, uint32_t baudrate, uint32_t itm_stream_bitm
      * which take the bridge mutex; that cannot happen inside portENTER_CRITICAL,
      * so the deinit runs at task priority. */
     swo_deinit(false);
+
+    /* Bytes of the previous session still queued for the host must not open the new capture. */
+    (void)tud_vendor_n_write_clear(TRACESWO_VENDOR_INTERFACE);
 
     if (baudrate == 0) {
         baudrate = SWO_DEFAULT_BAUD;
@@ -341,19 +356,26 @@ void swo_init(swo_coding_e swo_mode, uint32_t baudrate, uint32_t itm_stream_bitm
 
     /* Claim the UART before publishing swo_current_mode: the mode is what other modules test to
      * detect an active SWO session, so it must not be visible while the claim can still fail.
-     * FORCE still cooperatively evicts a stale target-serial binding on the same UART — the
+     * FORCE still cooperatively evicts a stale target-serial binding on the same UART - the
      * conflict checks above have already ruled out an intentional one. */
     if (uart_bridge_try_claim(&s_trace_ctx, TRACESWO_UART, UART_BRIDGE_CLAIM_FORCE) == false) {
-        gdb_out("Failed to claim the SWO UART\n");
+        gdb_out("SWO not enabled: failed to claim the SWO UART\n");
+        return;
+    }
+
+    traceswo_decoding = itm_stream_bitmask != 0;
+    traceswo_setmask(itm_stream_bitmask);
+    traceswo_decode_reset();
+
+    /* configure_uart re-checks the binding under the bridge mutex; a false return means the
+     * claim was undone by a concurrent structural operation. */
+    if (uart_bridge_configure_uart(&s_trace_ctx, baudrate, 8, 1, UART_PARITY_NONE) == false) {
+        uart_bridge_release(&s_trace_ctx);
+        gdb_out("SWO not enabled: lost the SWO UART during setup\n");
         return;
     }
 
     swo_current_mode = swo_mode;
-
-    traceswo_decoding = itm_stream_bitmask != 0;
-    traceswo_setmask(itm_stream_bitmask);
-
-    uart_bridge_configure_uart(&s_trace_ctx, baudrate, 8, 1, UART_PARITY_NONE);
 
     gdb_outf("Baudrate: %" PRIu32 " ", swo_get_baudrate());
 }
@@ -384,8 +406,10 @@ void traceswo_task_init(void)
     const platform_target_pins_t *const target_pins = platform_get_target_pins();
     assert(target_pins != NULL);
 
-    s_trace_bindings[TRACE_BINDING_IDX_SWO].pins[UART_BRIDGE_BINDING_PIN_RX].gpio = (int)target_pins->tdo;
-    s_trace_bindings[TRACE_BINDING_IDX_SWO].pins[UART_BRIDGE_BINDING_PIN_TX].gpio = (int)target_pins->tdi;
+    s_trace_bindings[TRACE_BINDING_IDX_SWO].pins[UART_BRIDGE_BINDING_PIN_RX].gpio =
+        PLATFORM_PIN_TO_GPIO(target_pins->tdo);
+    s_trace_bindings[TRACE_BINDING_IDX_SWO].pins[UART_BRIDGE_BINDING_PIN_TX].gpio =
+        PLATFORM_PIN_TO_GPIO(target_pins->tdi);
 
 #if configUSE_CORE_AFFINITY
     const BaseType_t result = xTaskCreateAffinitySet(traceswo_thread, "target_trace", TRACESWO_TASK_STACK_SIZE, NULL,
@@ -394,12 +418,43 @@ void traceswo_task_init(void)
     const BaseType_t result = xTaskCreate(
         traceswo_thread, "target_trace", TRACESWO_TASK_STACK_SIZE, NULL, TRACESWO_TASK_PRIORITY, &traceswo_task);
 #endif
-    assert(result == pdPASS);
+    if (result != pdPASS) {
+        panic("traceswo: task create");
+    }
 
     /* Initialise the bridge here, after the task handle is known but before the
      * scheduler is resumed in \c main.  This guarantees \c s_trace_ctx is fully
      * set up before \c swo_init can reach \c uart_bridge_try_claim from another task. */
     uart_bridge_init(&s_trace_ctx, &s_trace_cfg, traceswo_task);
+}
+
+/**
+ * \brief TinyUSB callback: a vendor IN packet left the device; resumes a raw SWO sink that a full FIFO refused.
+ *
+ * Runs in the USB task; see \c tud_cdc_tx_complete_cb in \c target_serial.c for the gating rationale.
+ *
+ * \param[in] idx        Vendor interface index whose IN transfer completed.
+ * \param[in] sent_bytes Number of bytes the transfer carried (unused).
+ */
+void tud_vendor_tx_cb(uint8_t idx, uint32_t sent_bytes)
+{
+    (void)sent_bytes;
+
+    if ((idx == TRACESWO_VENDOR_INTERFACE) && (s_usb_tx_stalled) && (s_trace_ctx.rx_use_dma) &&
+        (traceswo_task != NULL)) {
+        s_usb_tx_stalled = false;
+        xTaskNotify(traceswo_task, USB_CDC_NOTIF_SERIAL_RX_AVAILABLE, eSetBits);
+    }
+}
+
+void traceswo_get_rx_errors(struct uart_bridge_rx_errors *errors)
+{
+    uart_bridge_get_rx_errors(&s_trace_ctx, errors);
+}
+
+uint32_t traceswo_get_usb_dropped(void)
+{
+    return s_usb_dropped_bytes + traceswo_decode_get_dropped();
 }
 
 uint32_t swo_get_baudrate(void)

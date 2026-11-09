@@ -32,6 +32,7 @@
 
 #include "FreeRTOS.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 
 /**********************************************************************************************************************
@@ -46,6 +47,9 @@
 /**********************************************************************************************************************
  * Public Types
  **********************************************************************************************************************/
+
+/* Defined in uart_bridge.h; forward-declared so upstream users of this header do not pull the bridge in. */
+struct uart_bridge_rx_errors;
 
 /**
  * \brief Physical encoding selected for the SWO front-end.
@@ -104,10 +108,38 @@ void traceswo_setmask(uint32_t mask);
  * \param[in] drop_if_no_space  Drop data if USB TX is full.
  * \return \c false if output was dropped or stalled.
  */
-bool traceswo_decode(const void *buf, uint16_t len, bool flush, bool drop_if_no_space);
+bool traceswo_decode(const void *buf, size_t len, bool flush, bool drop_if_no_space);
 
 /**
- * \brief Create the FreeRTOS “target_trace” task (claims SWO DMA channels).
+ * \brief Discard any partially decoded ITM packet and buffered output; call when a capture (re)starts.
+ */
+void traceswo_decode_reset(void);
+
+/**
+ * \brief Snapshot the SWO UART receive error counters.
+ *
+ * \param[out] errors Receives the overrun and break/parity/framing error counts since boot.
+ */
+void traceswo_get_rx_errors(struct uart_bridge_rx_errors *errors);
+
+/**
+ * \brief Bytes lost on the USB side of the SWO path because the destination FIFO was full.
+ *
+ * Covers raw capture on the vendor endpoint and decoded ITM output on the target-serial CDC.
+ *
+ * \return Cumulative byte count since boot.
+ */
+uint32_t traceswo_get_usb_dropped(void);
+
+/**
+ * \brief Decoded ITM payload bytes discarded because the target-serial CDC had no room for them.
+ *
+ * \return Cumulative byte count since boot; \ref traceswo_decode_reset leaves it alone.
+ */
+uint32_t traceswo_decode_get_dropped(void);
+
+/**
+ * \brief Create the FreeRTOS "target_trace" task (claims SWO DMA channels).
  */
 void traceswo_task_init(void);
 

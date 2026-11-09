@@ -38,6 +38,14 @@
 #define RP_UART_INT_OE_BITS         (UART_UARTMIS_OEMIS_BITS) /**< \c MIS mask: overrun error interrupt. */
 
 /**
+ * \brief \c DR bits flagging a received character as erroneous: break, parity or framing error.
+ *
+ * The overrun flag (\c DR.OE) is left out: it marks a lost character, not this one, and is counted
+ * through the overrun interrupt instead.
+ */
+#define UART_EX_DR_DATA_ERROR_BITS (UART_UARTDR_BE_BITS | UART_UARTDR_PE_BITS | UART_UARTDR_FE_BITS)
+
+/**
  * \brief RX/TX FIFO depth of the RP2040 PL011 UART, in bytes.
  *
  * The Pico SDK does not expose this hardware fact as a constant; defined here so consumers can
@@ -80,11 +88,11 @@ typedef enum uart_ex_rx_fifo_level {
  * directly into \ref uart_ex_set_int_fifo_levels.
  */
 typedef enum uart_ex_tx_fifo_level {
-    UART_EX_TX_FIFO_LEVEL_1_8 = 0, /**< Trigger when FIFO occupancy ≤ 1/8. */
-    UART_EX_TX_FIFO_LEVEL_1_4,     /**< Trigger when FIFO occupancy ≤ 1/4. */
-    UART_EX_TX_FIFO_LEVEL_1_2,     /**< Trigger when FIFO occupancy ≤ 1/2. */
-    UART_EX_TX_FIFO_LEVEL_3_4,     /**< Trigger when FIFO occupancy ≤ 3/4. */
-    UART_EX_TX_FIFO_LEVEL_7_8,     /**< Trigger when FIFO occupancy ≤ 7/8. */
+    UART_EX_TX_FIFO_LEVEL_1_8 = 0, /**< Trigger when FIFO occupancy <= 1/8. */
+    UART_EX_TX_FIFO_LEVEL_1_4,     /**< Trigger when FIFO occupancy <= 1/4. */
+    UART_EX_TX_FIFO_LEVEL_1_2,     /**< Trigger when FIFO occupancy <= 1/2. */
+    UART_EX_TX_FIFO_LEVEL_3_4,     /**< Trigger when FIFO occupancy <= 3/4. */
+    UART_EX_TX_FIFO_LEVEL_7_8,     /**< Trigger when FIFO occupancy <= 7/8. */
     UART_EX_TX_FIFO_LEVEL_COUNT,   /**< Number of valid trigger levels (sentinel; not a level). */
 } uart_ex_tx_fifo_level_e;
 
@@ -208,6 +216,42 @@ static inline uint32_t uart_ex_get_int_status(uart_inst_t *uart)
 static inline uint8_t uart_ex_read(uart_inst_t *uart)
 {
     return (uint8_t)(uart_get_hw(uart)->dr);
+}
+
+/**
+ * \brief Pop one RX FIFO entry together with its PL011 error flags.
+ *
+ * \param[in] uart RP2040 UART instance.
+ * \return Raw \c DR value: data in bits 7:0, \ref UART_EX_DR_DATA_ERROR_BITS and \c DR.OE above.
+ */
+static inline uint32_t uart_ex_read_raw(uart_inst_t *uart)
+{
+    return uart_get_hw(uart)->dr;
+}
+
+/**
+ * \brief Enable or disable the receive overrun interrupt (\c IMSC.OEIM).
+ *
+ * \param[in] uart    RP2040 UART instance.
+ * \param[in] enabled \c true to enable the overrun interrupt; \c false to disable it.
+ */
+static inline void uart_ex_set_overrun_irq_enabled(uart_inst_t *uart, const bool enabled)
+{
+    hw_write_masked(
+        &uart_get_hw(uart)->imsc, (bool_to_bit(enabled) << UART_UARTIMSC_OEIM_LSB), UART_UARTIMSC_OEIM_BITS);
+}
+
+/**
+ * \brief Acknowledge an overrun: clear the \c OE interrupt and the sticky receive-status errors.
+ *
+ * Writing any value to \c RSR/ECR clears the sticky \c OE/BE/PE/FE status bits.
+ *
+ * \param[in] uart RP2040 UART instance.
+ */
+static inline void uart_ex_clear_overrun(uart_inst_t *uart)
+{
+    uart_get_hw(uart)->rsr = 0;
+    hw_set_bits(&uart_get_hw(uart)->icr, UART_UARTICR_OEIC_BITS);
 }
 
 /**

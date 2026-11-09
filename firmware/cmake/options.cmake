@@ -21,11 +21,17 @@ else()
     set(CONFIG_NUMBER_OF_CORES_DEFAULT "2")
 endif()
 
-set(CONFIG_NUMBER_OF_CORES "${CONFIG_NUMBER_OF_CORES_DEFAULT}" CACHE STRING
+# An empty cache value means "follow the build type", resolved on every configure: caching the
+# derived default would keep the core count of the first configure after CMAKE_BUILD_TYPE changes.
+set(CONFIG_NUMBER_OF_CORES "" CACHE STRING
     "Number of MCU cores to use
-    Valid values: 1 (single core), 2 (dual core)
-    Default: 1 for Debug builds, 2 otherwise"
+    Valid values: 1 (single core), 2 (dual core), empty (follow the build type)
+    Default: empty, i.e. 1 for Debug builds, 2 otherwise"
 )
+
+if(CONFIG_NUMBER_OF_CORES STREQUAL "")
+    set(CONFIG_NUMBER_OF_CORES "${CONFIG_NUMBER_OF_CORES_DEFAULT}")
+endif()
 
 # Validate CONFIG_NUMBER_OF_CORES
 if(NOT CONFIG_NUMBER_OF_CORES EQUAL 1 AND NOT CONFIG_NUMBER_OF_CORES EQUAL 2)
@@ -57,15 +63,15 @@ option(CONFIG_ENABLE_SEGGER_SYSVIEW "Enable Segger SystemView trace in single-co
 # values are left untouched, so a later reconfigure with valid prerequisites still honours the
 # user's original intent.
 if(CONFIG_ENABLE_SEGGER_RTT AND NOT BUILD_TYPE STREQUAL "DEBUG")
-    message(INFO "CONFIG_ENABLE_SEGGER_RTT=ON requires Debug build; disabling for this build.")
+    message(STATUS "CONFIG_ENABLE_SEGGER_RTT=ON requires Debug build; disabling for this build.")
     set(CONFIG_ENABLE_SEGGER_RTT OFF)
 endif()
 if(CONFIG_ENABLE_SEGGER_SYSVIEW AND NOT BUILD_TYPE STREQUAL "DEBUG")
-    message(INFO "CONFIG_ENABLE_SEGGER_SYSVIEW=ON requires Debug build; disabling for this build.")
+    message(STATUS "CONFIG_ENABLE_SEGGER_SYSVIEW=ON requires Debug build; disabling for this build.")
     set(CONFIG_ENABLE_SEGGER_SYSVIEW OFF)
 endif()
 if(CONFIG_ENABLE_SEGGER_SYSVIEW AND NOT CONFIG_NUMBER_OF_CORES EQUAL 1)
-    message(INFO "CONFIG_ENABLE_SEGGER_SYSVIEW=ON requires CONFIG_NUMBER_OF_CORES=1; disabling for this build.")
+    message(STATUS "CONFIG_ENABLE_SEGGER_SYSVIEW=ON requires CONFIG_NUMBER_OF_CORES=1; disabling for this build.")
     set(CONFIG_ENABLE_SEGGER_SYSVIEW OFF)
 endif()
 
@@ -78,9 +84,11 @@ set(CONFIG_GDB_IF_BUFFER_SIZE "1024" CACHE STRING
     Default: 1024"
 )
 
-# Validate CONFIG_GDB_IF_BUFFER_SIZE
-if(CONFIG_GDB_IF_BUFFER_SIZE LESS 64 OR CONFIG_GDB_IF_BUFFER_SIZE GREATER 65536)
-    message(FATAL_ERROR "CONFIG_GDB_IF_BUFFER_SIZE must be between 64 and 65536, got: ${CONFIG_GDB_IF_BUFFER_SIZE}")
+# Validate CONFIG_GDB_IF_BUFFER_SIZE. Two static buffers of this size live in RAM; the RP2040
+# image is already close to its RAM limit, so the range is capped well below the 64 KiB a
+# uint16_t could express.
+if(CONFIG_GDB_IF_BUFFER_SIZE LESS 64 OR CONFIG_GDB_IF_BUFFER_SIZE GREATER 8192)
+    message(FATAL_ERROR "CONFIG_GDB_IF_BUFFER_SIZE must be between 64 and 8192, got: ${CONFIG_GDB_IF_BUFFER_SIZE}")
 endif()
 
 # ============================================================================
@@ -92,11 +100,19 @@ set(CONFIG_SWO_DECODE_BUFFER_SIZE "1024" CACHE STRING
     Default: 1024"
 )
 
-# Validate CONFIG_SWO_DECODE_BUFFER_SIZE
-if(CONFIG_SWO_DECODE_BUFFER_SIZE LESS 64 OR CONFIG_SWO_DECODE_BUFFER_SIZE GREATER 65536)
+# Validate CONFIG_SWO_DECODE_BUFFER_SIZE. The decoder forwards only when the whole buffer fits
+# into the CDC TX FIFO (CFG_TUD_CDC_TX_BUFSIZE = 2048 in config/tinyusb/tusb_config.h), so a
+# larger buffer would never be flushed; traceswodecode.c re-checks this with a _Static_assert.
+if(CONFIG_SWO_DECODE_BUFFER_SIZE LESS 64 OR CONFIG_SWO_DECODE_BUFFER_SIZE GREATER 2048)
     message(FATAL_ERROR
-        "CONFIG_SWO_DECODE_BUFFER_SIZE must be between 64 and 65536, got: ${CONFIG_SWO_DECODE_BUFFER_SIZE}")
+        "CONFIG_SWO_DECODE_BUFFER_SIZE must be between 64 and 2048, got: ${CONFIG_SWO_DECODE_BUFFER_SIZE}")
 endif()
+
+# ============================================================================
+# Build Checks
+# ============================================================================
+
+option(MIOLINK_WARNINGS_AS_ERRORS "Treat warnings in MioLink sources as errors (used by CI)" OFF)
 
 # ============================================================================
 # Print Configuration Summary
@@ -110,4 +126,5 @@ message(STATUS "  Segger RTT enabled: ${CONFIG_ENABLE_SEGGER_RTT}")
 message(STATUS "  Segger SystemView enabled: ${CONFIG_ENABLE_SEGGER_SYSVIEW}")
 message(STATUS "  GDB IF buffer size: ${CONFIG_GDB_IF_BUFFER_SIZE} bytes")
 message(STATUS "  SWO decode buffer size: ${CONFIG_SWO_DECODE_BUFFER_SIZE} bytes")
+message(STATUS "  Warnings as errors: ${MIOLINK_WARNINGS_AS_ERRORS}")
 message(STATUS "============================")

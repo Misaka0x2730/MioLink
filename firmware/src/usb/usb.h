@@ -87,7 +87,7 @@ uint16_t usb_get_config(void);
 bool usb_config_is_updated(void);
 
 /**
- * \brief Clear the “configuration updated” latch after handling.
+ * \brief Clear the "configuration updated" latch after handling.
  */
 void usb_config_clear_updated(void);
 

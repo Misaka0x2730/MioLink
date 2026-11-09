@@ -40,20 +40,21 @@
 #include "swd.h"
 #include "target.h"
 #include "target_internal.h"
+#include "gdb_packet.h"
 
 /**********************************************************************************************************************
  * Private Functions Prototypes
  **********************************************************************************************************************/
 
 /**
- * \brief Emit a SWD line-reset (≥50 SWCLK cycles SWDIO high) optionally followed by idle cycles.
+ * \brief Emit a SWD line-reset (>=50 SWCLK cycles SWDIO high) optionally followed by idle cycles.
  *
  * \param[in] idle_cycles If \c true, append four extra idle cycles after the reset (per ADIv5 §B5.3).
  */
 static void swd_line_reset_sequence(const bool idle_cycles);
 
 /**
- * \brief Walk through the JTAG→Dormant→SWD selection alert sequence to bring the DP into SWD.
+ * \brief Walk through the JTAG->Dormant->SWD selection alert sequence to bring the DP into SWD.
  */
 static void dormant_to_swd_sequence(void);
 
@@ -228,6 +229,13 @@ bool adiv5_swd_scan(void)
  */
 bool adiv5_swd_scan_targetid(const uint32_t targetid)
 {
+    /* An unidentified board has no pin map and no PIO program; refuse up front instead of
+     * timing out on every transaction. */
+    if (platform_board_is_identified() == false) {
+        gdb_out("Board not identified (unknown hardware revision straps): SWD is unavailable\n");
+        return false;
+    }
+
     /* Free the device list if any */
     target_list_free();
 

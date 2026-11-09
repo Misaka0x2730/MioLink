@@ -4,7 +4,8 @@ This project is a port of the [Black Magic Probe project](https://github.com/bla
 The project is a USB debugger that supports a lot of ARM Cortex target processors ([see supported device list here](https://black-magic.org/supported-targets.html)) via SWD and JTAG interfaces.  
 It also supports debug output via Serial Wire Output (SWO) and RTT. Additionally, the device has an extra UART serial port that can be accessed through a second Virtual COM port.  
 This README contains only the basic information: information about the hardware, how to build the firmware and flash the probe.  
-Detailed instructions on how to use the debugger, how to configure SWO, RTT and etc. you can find on [the project's wiki](https://github.com/Misaka0x2730/MioLink/wiki).
+Detailed instructions on how to use the debugger, how to configure SWO, RTT and etc. you can find on [the project's wiki](https://github.com/Misaka0x2730/MioLink/wiki).  
+Note: SWO shares the TDO pin with JTAG and with the optional "UART on TDI/TDO" mode, so `monitor swo enable` is refused while JTAG is active or `monitor uart_on_tdi_tdo enable` is in effect. The refusal is printed as `SWO not enabled: ...`; it takes precedence over the `Trace enabled for BMP serial ...` line that Black Magic prints afterwards.
 
 # Table of Content
 - [Hardware](#hardware)
@@ -138,7 +139,8 @@ The following tools are required to build this project:
 ## Board selection
 The firmware is built with the `-DPICO_BOARD=<board>` option passed to `cmake`, which selects the target board.  
 By default, `-DPICO_BOARD=auto_rp2040` is used: a single firmware image is built that detects the board at runtime (MioLink rev. A/B, MioLink_Pico, Pico, or Pico W) using hardware strap pins and CYW43/ADC probing.  
-If you want an image limited to a single board, pass `-DPICO_BOARD=<board>` with a specific board name. In this case, only the code and drivers for the selected board are included, and runtime detection is disabled.
+If you want an image limited to a single board, pass `-DPICO_BOARD=<board>` with a specific board name. In this case, only the code and drivers for the selected board are included, and runtime detection is disabled.  
+Note for Pico/Pico W with the `auto_rp2040` image: GP14 and GP15 are the MioLink hardware revision straps, so leave them unconnected. A Pico with GP14 pulled low by external circuitry cannot be told apart from a MioLink board and will be detected as one; use the `pico`/`pico_w` image in that case.
 
 The following board options are available:
 
@@ -170,12 +172,23 @@ The simplest way to build the firmware under Windows environment is to use MinGW
 ### Install all requirements and clone the repository
 1. Download and install [MSYS2](https://www.msys2.org/);
 2. Run mingw64;
+3. Upgrade packets, MinGW64 will be restarted:  ```pacman -Syu```
+4. Install all requirements:  ```pacman -S git mingw-w64-x86_64-python mingw-w64-x86_64-make mingw-w64-x86_64-cmake mingw-w64-x86_64-arm-none-eabi-gcc mingw-w64-x86_64-gcc```
+5. Clone this project with submodules:  ```git clone --recurse-submodules https://github.com/Misaka0x2730/MioLink.git```
+6. Change current dir:  ```cd MioLink/firmware```
 
 ### Build debug image:
+1. Create working directory:  ```mkdir debug```
+2. Go to working directory:  ```cd debug```
+3. Run cmake:  ```cmake -DCMAKE_BUILD_TYPE=Debug -G "MinGW Makefiles" ..```
+4. Build image:  ```cmake --build .```
 5. Use ```MioLink.uf2``` to flash device via factory USB-MSC bootloader.
 
 ### Build release image:
-```raw
+1. Create working directory:  ```mkdir release```
+2. Go to working directory:  ```cd release```
+3. Run cmake:  ```cmake -DCMAKE_BUILD_TYPE=Release -G "MinGW Makefiles" ..```
+4. Build image:  ```cmake --build .```
 5. Use ```MioLink.uf2``` to flash device via factory USB-MSC bootloader.
 
 ## Build on Ubuntu
@@ -183,25 +196,34 @@ The simplest way to build the firmware under Windows environment is to use MinGW
 1. Download and install all requirements:
 ```
 cd /opt
-sudo wget "https://developer.arm.com/-/media/Files/downloads/gnu/12.2.rel1/binrel/arm-gnu-toolchain-12.2.rel1-x86_64-arm-none-eabi.tar.xz"
-sudo tar -xf arm-gnu-toolchain-12.2.rel1-x86_64-arm-none-eabi.tar.xz
-sudo rm arm-gnu-toolchain-12.2.rel1-x86_64-arm-none-eabi.tar.xz
-export PATH="$PATH":/opt/arm-gnu-toolchain-12.2.rel1-x86_64-arm-none-eabi/bin
+sudo wget "https://developer.arm.com/-/media/Files/downloads/gnu/14.2.rel1/binrel/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi.tar.xz"
+sudo tar -xf arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi.tar.xz
+sudo rm arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi.tar.xz
+export PATH="$PATH":/opt/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi/bin
 sudo apt-get install git python3 cmake
-```raw
+```
 Note: ```export PATH``` will set the path environment variable only for the current session.  
-If you want to set PATH permanently, you need to add ```export PATH="$PATH":/opt/arm-gnu-toolchain-12.2.rel1-x86_64-arm-none-eabi/bin``` to your ```~/.profile``` or ```~/.bashrc```.
+If you want to set PATH permanently, you need to add ```export PATH="$PATH":/opt/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi/bin``` to your ```~/.profile``` or ```~/.bashrc```.
 
 2. Clone this project with submodules into home directory:
 ```
 cd ~
 git clone --recurse-submodules https://github.com/Misaka0x2730/MioLink.git
+```
+3. Change current dir:  ```cd MioLink/firmware```
 
 ### Build debug image:
+1. Create working directory:  ```mkdir debug```
+2. Go to working directory:  ```cd debug```
+3. Run cmake:  ```cmake -DCMAKE_BUILD_TYPE=Debug -G "Unix Makefiles" ..```
+4. Build image:  ```cmake --build .```
 5. Use ```MioLink.uf2``` to flash device via factory USB-MSC bootloader.
 
 ### Build release image:
-```raw
+1. Create working directory:  ```mkdir release```
+2. Go to working directory:  ```cd release```
+3. Run cmake:  ```cmake -DCMAKE_BUILD_TYPE=Release -G "Unix Makefiles" ..```
+4. Build image:  ```cmake --build .```
 5. Use ```MioLink.uf2``` to flash device via factory USB-MSC bootloader.
 
 ## Build on Mac OS
@@ -213,12 +235,21 @@ git clone --recurse-submodules https://github.com/Misaka0x2730/MioLink.git
 5. Clone this project with submodules:
 ```
 git clone --recurse-submodules https://github.com/Misaka0x2730/MioLink.git
+```
+6. Change current dir:  ```cd MioLink/firmware```
 
 ### Build debug image:
+1. Create working directory:  ```mkdir debug```
+2. Go to working directory:  ```cd debug```
+3. Run cmake:  ```cmake -DCMAKE_BUILD_TYPE=Debug -G "Unix Makefiles" ..```
+4. Build image:  ```cmake --build .```
 5. Use ```MioLink.uf2``` to flash device via factory USB-MSC bootloader.
 
 ### Build release image:
-```raw
+1. Create working directory:  ```mkdir release```
+2. Go to working directory:  ```cd release```
+3. Run cmake:  ```cmake -DCMAKE_BUILD_TYPE=Release -G "Unix Makefiles" ..```
+4. Build image:  ```cmake --build .```
 5. Use ```MioLink.uf2``` to flash device via factory USB-MSC bootloader.
 
 ## How to flash the probe
@@ -228,5 +259,3 @@ git clone --recurse-submodules https://github.com/Misaka0x2730/MioLink.git
 4. Release BOOT (BOOTSEL on Pico and Pico W) button;
 5. Drag-and-Drop ```MioLink.uf2``` file to mass storage device;
 6. The device will be flashed and rebooted automatically, after which it is ready for use.
-
-```

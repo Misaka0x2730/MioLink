@@ -35,7 +35,7 @@
  * Public Definitions
  **********************************************************************************************************************/
 
-#define USB_CDC_NOTIF_USB_RX_AVAILABLE    (0x01) /**< Host→device USB OUT data available (task notify bit). */
+#define USB_CDC_NOTIF_USB_RX_AVAILABLE    (0x01) /**< Host->device USB OUT data available (task notify bit). */
 #define USB_CDC_NOTIF_LINE_STATE_UPDATE   (0x02) /**< DTR/RTS line state change from host. */
 #define USB_CDC_NOTIF_LINE_CODING_UPDATE  (0x04) /**< Baud/format (\c line_coding) update from host. */
 #define USB_CDC_NOTIF_SERIAL_RX_AVAILABLE (0x08) /**< Target UART RX data ready (DMA or IRQ path). */
@@ -60,7 +60,7 @@
  **********************************************************************************************************************/
 
 /**
- * \brief Logical CDC interface index for composite USB (GDB, target UART, …).
+ * \brief Logical CDC interface index for composite USB (GDB, target UART, ...).
  */
 typedef enum {
     USB_CDC_GDB = 0,       /**< CDC 0: GDB remote serial protocol channel. */
@@ -81,7 +81,7 @@ _Static_assert(USB_CDC_NUM == CFG_TUD_CDC);
  * interface. In practice, call this either before \ref blackmagic_usb_init for the interface,
  * or with the FreeRTOS scheduler suspended across init and registration so the USB task cannot
  * run in between. Only one listener per interface is tracked; a second call overwrites the
- * previous binding. The mask filters which \c USB_CDC_NOTIF_* bits reach the task — bits
+ * previous binding. The mask filters which \c USB_CDC_NOTIF_* bits reach the task - bits
  * absent from the mask are silently dropped at the callback site.
  *
  * \param[in] cdc         Target CDC interface.

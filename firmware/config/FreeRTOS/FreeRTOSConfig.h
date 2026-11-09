@@ -93,7 +93,7 @@
 
 /* Hook function related definitions. */
 #define configCHECK_FOR_STACK_OVERFLOW     2
-#define configUSE_MALLOC_FAILED_HOOK       0
+#define configUSE_MALLOC_FAILED_HOOK       1
 #define configUSE_DAEMON_TASK_STARTUP_HOOK 0
 
 /* Run time and task stats gathering related definitions. */
@@ -137,8 +137,23 @@
 #define configUSE_CORE_AFFINITY 0
 #endif
 
-/* Define to trap errors during development. */
-#define configASSERT assert
+/* Kernel invariant checks must survive Release: assert() compiles out under NDEBUG, and a task
+ * that continues on a broken kernel invariant corrupts memory silently. The kernel runs from RAM
+ * on RP2040, so the Release form is a bare trap (a few bytes per site) rather than panic(); the
+ * HardFault it raises reaches miolink_panic through isr_hardfault, which reboots the probe. */
+#if !defined(__ASSEMBLER__)
+#if defined(NDEBUG)
+#define configASSERT(x)         \
+    do {                        \
+        if (!(x)) {             \
+            __builtin_trap();   \
+        }                       \
+    } while (0)
+#else
+#include <assert.h>
+#define configASSERT(x) assert(x)
+#endif
+#endif
 
 /* Set the following definitions to 1 to include the API function, or zero
 to exclude the API function. */

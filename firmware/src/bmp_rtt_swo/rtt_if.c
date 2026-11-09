@@ -47,35 +47,43 @@
 #include "gdb_if_ex.h"
 #include "rtt.h"
 #include "rtt_if.h"
+#include "rtt_if_ex.h"
 
 /**********************************************************************************************************************
  * Private Definitions
  **********************************************************************************************************************/
 
 #define RTT_IF_USB_PACKET_SIZE \
-    (CFG_TUD_CDC_EP_BUFSIZE)            /**< USB CDC bulk endpoint packet size used for chunked RTT transfers. */
-#define RTT_IF_TX_TIMEOUT_MS     (25U)  /**< Maximum wait, in ms, for USB CDC to accept a chunk before dropping it. */
-#define RTT_IF_TX_RETRY_DELAY_MS (1U)   /**< Yield delay (ms) between USB CDC retries in \ref rtt_write. */
+    (CFG_TUD_CDC_EP_BUFSIZE)           /**< USB CDC bulk endpoint packet size used for chunked RTT transfers. */
+#define RTT_IF_TX_TIMEOUT_MS     (25U) /**< Maximum wait, in ms, for USB CDC to accept a chunk before dropping it. */
+#define RTT_IF_TX_RETRY_DELAY_MS (1U)  /**< Yield delay (ms) between USB CDC retries in \ref rtt_write. */
 
 /**********************************************************************************************************************
  * Private Types
  **********************************************************************************************************************/
 
 /**
- * \brief RTT down-channel (host→target) receive ring buffer state.
+ * \brief RTT down-channel (host->target) receive ring buffer state.
  *
  * \note Single-producer / single-consumer lock-free ring.  The producer
  *       (\c rtt_serial_receive_callback, called from \c target_serial_thread on core 0)
  *       writes only \c head; the consumer (\c rtt_getchar, called from the target
  *       command loop) writes only \c tail.  Cross-core visibility is enforced by
  *       explicit \c __dmb() barriers around the \c head / \c tail updates and the
- *       corresponding buffer-byte access — \c volatile alone does not provide CPU
+ *       corresponding buffer-byte access - \c volatile alone does not provide CPU
  *       memory-ordering guarantees.
  */
 typedef struct rtt_recv_state {
-    char buf[RTT_DOWN_BUF_SIZE]; /**< Circular buffer holding host→target RTT bytes. */
+    char buf[RTT_DOWN_BUF_SIZE]; /**< Circular buffer holding host->target RTT bytes. */
     volatile uint32_t head;      /**< Write cursor for \c buf; only the producer writes it. */
     volatile uint32_t tail;      /**< Read cursor for \c buf; only the consumer writes it. */
+    /**
+     * \brief Set by the producer when it left host bytes in the CDC FIFO for lack of room here.
+     *
+     * TinyUSB raises no new RX callback while its FIFO stays full, so the consumer asks the serial
+     * task for a re-poll once a packet's worth of room is free again.
+     */
+    volatile bool backpressure;
 } rtt_recv_state_t;
 
 /**********************************************************************************************************************
@@ -83,9 +91,9 @@ typedef struct rtt_recv_state {
  **********************************************************************************************************************/
 
 /**
- * \brief RTT down-channel receive state shared between USB RX callback and \ref rtt_getchar.
+ * \brief RTT down-channel receive state shared between the serial task and \ref rtt_getchar.
  */
-static rtt_recv_state_t s_rtt_recv = {.buf = {0}, .head = 0, .tail = 0};
+static rtt_recv_state_t s_rtt_recv = {.buf = {0}, .head = 0, .tail = 0, .backpressure = false};
 
 /**********************************************************************************************************************
  * Private Functions Prototypes
@@ -125,32 +133,37 @@ inline static uint32_t recv_bytes_free(void)
  * Public Functions
  **********************************************************************************************************************/
 
-/**
- * \brief USB-serial RX callback: drain pending bytes and stash them in the RTT down-channel buffer.
- *
- * Called when USB UART has received new data for the target. Must remain fast (runs from USB context).
- */
 void rtt_serial_receive_callback(void)
 {
     char usb_buf[RTT_IF_USB_PACKET_SIZE] = {0};
 
-    const uint32_t len = target_serial_read((uint8_t *)usb_buf, sizeof(usb_buf));
-
-    /* skip flag: drop packet if not enough free buffer space */
-    if ((rtt_flag_skip) && (len > recv_bytes_free())) {
-        return;
-    }
-
-    /* copy data to s_rtt_recv.buf */
-    for (uint32_t i = 0; i < len; i++) {
-        uint32_t next_recv_head = (s_rtt_recv.head + 1U) % sizeof(s_rtt_recv.buf);
-        if (next_recv_head == s_rtt_recv.tail) {
-            break; /* overflow */
+    while (true) {
+        const uint32_t room = recv_bytes_free();
+        if (room == 0U) {
+            if (rtt_flag_skip) {
+                while (target_serial_read((uint8_t *)usb_buf, sizeof(usb_buf)) > 0U) {
+                    /* Drop policy: discard rather than stall the CDC. */
+                }
+            } else {
+                s_rtt_recv.backpressure = true;
+            }
+            break;
         }
-        s_rtt_recv.buf[s_rtt_recv.head] = usb_buf[i];
-        /* Ensure the byte write is globally visible before publishing the new head. */
-        __dmb();
-        s_rtt_recv.head = next_recv_head;
+
+        const uint32_t want = (room < sizeof(usb_buf)) ? room : (uint32_t)sizeof(usb_buf);
+        const uint32_t len = target_serial_read((uint8_t *)usb_buf, want);
+        if (len == 0U) {
+            break;
+        }
+
+        /* len <= room, so the ring cannot overflow here. */
+        for (uint32_t i = 0; i < len; i++) {
+            const uint32_t next_recv_head = (s_rtt_recv.head + 1U) % sizeof(s_rtt_recv.buf);
+            s_rtt_recv.buf[s_rtt_recv.head] = usb_buf[i];
+            /* Ensure the byte write is globally visible before publishing the new head. */
+            __dmb();
+            s_rtt_recv.head = next_recv_head;
+        }
     }
 }
 
@@ -178,6 +191,12 @@ int32_t rtt_getchar(const uint32_t channel)
     __dmb();
     s_rtt_recv.tail = (s_rtt_recv.tail + 1U) % sizeof(s_rtt_recv.buf);
 
+    /* Bytes were left in the CDC FIFO; once a packet fits again, have the serial task fetch them. */
+    if ((s_rtt_recv.backpressure) && (recv_bytes_free() >= RTT_IF_USB_PACKET_SIZE)) {
+        s_rtt_recv.backpressure = false;
+        target_serial_request_usb_rx_poll();
+    }
+
     return retval;
 }
 
@@ -198,7 +217,7 @@ bool rtt_nodata(const uint32_t channel)
 }
 
 /**
- * \brief Forward RTT target→host bytes over the USB serial CDC, in \ref RTT_IF_USB_PACKET_SIZE chunks.
+ * \brief Forward RTT target->host bytes over the USB serial CDC, in \ref RTT_IF_USB_PACKET_SIZE chunks.
  *
  * \param[in] channel RTT channel index (only \c 0 is implemented).
  * \param[in] buf     Source buffer.

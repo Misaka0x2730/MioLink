@@ -83,10 +83,9 @@
  * \param[in] _itfnum Interface number assigned to the DFU runtime interface.
  * \param[in] _stridx String descriptor index used for both the association and the interface.
  */
-#define MAKE_DFU_DESCRIPTOR(_itfnum, _stridx)                                                                          \
-    8, TUSB_DESC_INTERFACE_ASSOCIATION, _itfnum, 1, TUSB_CLASS_APPLICATION_SPECIFIC,                                   \
-        APP_SUBCLASS_DFU_RUNTIME, DFU_PROTOCOL_RT, _stridx,                                                            \
-    TUD_DFU_RT_DESCRIPTOR(_itfnum, _stridx, 0x09, 255, 1024)
+#define MAKE_DFU_DESCRIPTOR(_itfnum, _stridx)                                                                  \
+    8, TUSB_DESC_INTERFACE_ASSOCIATION, _itfnum, 1, TUSB_CLASS_APPLICATION_SPECIFIC, APP_SUBCLASS_DFU_RUNTIME, \
+        DFU_PROTOCOL_RT, _stridx, TUD_DFU_RT_DESCRIPTOR(_itfnum, _stridx, 0x09, 255, 1024)
 
 #define DFU_RT_DESC_SIZE (8 + TUD_DFU_RT_DESC_LEN) /**< Size of the DFU runtime descriptor block in bytes. */
 
@@ -255,6 +254,8 @@ static char const *string_desc_arr[] = {
 
 static uint16_t string_descriptor[USB_STRING_DESCRIPTOR_BUF_LEN] = {0}; /**< Latest UTF-16 string descriptor. */
 
+/* The byte rows below group one UTF-16 name per line, which the formatter would explode into one byte per line. */
+/* clang-format off */
 /**
  * \brief Microsoft OS 2.0 descriptor blob enabling WinUSB auto-binding for the trace interface.
  */
@@ -334,6 +335,11 @@ static const uint8_t desc_ms_os_20[] = {
     'd', 0, '2', 0, '0', 0, '1', 0, 'a', 0, '}', 0, 0, 0,
 #endif
 };
+/* clang-format on */
+
+/* The length macros above are maintained by hand; a mismatch would break enumeration silently. */
+_Static_assert(sizeof(desc_fs_configuration) == ITF_CONFIG_LEN, "ITF_CONFIG_LEN does not match the descriptor");
+_Static_assert(sizeof(desc_ms_os_20) == MS_OS_20_DESC_LEN, "MS_OS_20_DESC_LEN does not match the descriptor");
 
 /**
  * \brief Binary Object Store descriptor advertising the Microsoft OS 2.0 capability.
@@ -593,5 +599,7 @@ void blackmagic_usb_init(void)
         xTaskCreate(usb_task_thread, "usb_task", USB_TASK_STACK_SIZE, NULL, USB_TASK_PRIORITY, &usb_task);
 #endif
 
-    assert(result == pdPASS);
+    if (result != pdPASS) {
+        panic("usb: task create");
+    }
 }

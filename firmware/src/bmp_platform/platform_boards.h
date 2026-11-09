@@ -28,6 +28,8 @@
 
 #include "platform_pico_board_config.h"
 
+#include <stdbool.h>
+
 /**********************************************************************************************************************
  * Public Definitions
  **********************************************************************************************************************/
@@ -117,5 +119,20 @@ typedef enum {
     PLATFORM_DEVICE_TYPE_PICO,         /**< Raspberry Pi Pico used as a debug probe. */
     PLATFORM_DEVICE_TYPE_PICO_W,       /**< Raspberry Pi Pico W used as a debug probe. */
 } platform_device_type_t;
+
+/**********************************************************************************************************************
+ * Public Functions Prototypes
+ **********************************************************************************************************************/
+
+/**
+ * \brief Whether the running board was identified and has a real pin map.
+ *
+ * \c false for strap combinations no revision covers; \ref platform_get_target_pins and
+ * \ref platform_get_led_pins then report everything as \ref PIN_NOT_CONNECTED so no GPIO is
+ * driven with a pin number borrowed from another board.
+ *
+ * \return \c true when the pin map belongs to a known board.
+ */
+bool platform_board_is_identified(void);
 
 #endif /* MIOLINK_PLATFORM_BOARDS_H */

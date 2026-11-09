@@ -37,6 +37,10 @@
 #include "tap_pio.h"
 #include "jtagtap.h"
 #include "adiv5.h"
+#include "gdb_packet.h"
+#if defined(PLATFORM_HAS_TRACESWO)
+#include "swo.h"
+#endif
 
 #include "pio_jtag.pio.h"
 
@@ -119,8 +123,27 @@ typedef enum {
 jtag_proc_s jtag_proc = {0}; /**< Black Magic JTAG procedure vtable, populated by \c jtagtap_init. */
 
 /**********************************************************************************************************************
+ * Private Data
+ **********************************************************************************************************************/
+
+/**
+ * \brief \c true once \ref jtagtap_init has programmed the PIO for an identified board.
+ *
+ * While \c false the vtable functions act as an empty chain (TDO reads as all ones), so upstream
+ * \c jtag_scan reports "no devices" instead of dereferencing a \c NULL procedure.
+ */
+static bool s_jtag_ready = false;
+
+/**********************************************************************************************************************
  * Private Functions Prototypes
  **********************************************************************************************************************/
+
+/**
+ * \brief Whether the JTAG program is loaded and SM0/SM1 still belong to JTAG; see \c swdptap_is_ready.
+ *
+ * \return \c true when JTAG commands may be issued.
+ */
+static bool jtagtap_is_ready(void);
 
 /**
  * \brief Soft-reset the TAP via a TMS-high sequence (delegates to \c jtagtap_soft_reset).
@@ -149,8 +172,10 @@ static void jtagtap_tms_seq(uint32_t tms_states, size_t ticks);
  * \param[in]  data_in   Source TDI bits (LSB-first byte stream); \c NULL shifts zeros out.
  * \param[in]  ticks     Number of bits to shift; must be non-zero and at most
  *                       \ref JTAG_MAX_TICKS_PER_CMD.
+ * \return \c false when the PIO watchdog fired and the state machine was recovered, so the
+ *         caller stops feeding the remaining commands of a split sequence.
  */
-static void jtagtap_tdi_tdo_cmd(uint8_t *data_out, bool final_tms, const uint8_t *data_in, size_t ticks);
+static bool jtagtap_tdi_tdo_cmd(uint8_t *data_out, bool final_tms, const uint8_t *data_in, size_t ticks);
 
 /**
  * \brief Bidirectional TDI/TDO shift of \a clock_cycles bits with optional final TMS=1.
@@ -209,9 +234,16 @@ void jtagtap_init(void)
      * The captured value is reapplied after the SMs are back up. */
     const uint32_t saved_freq = platform_max_frequency_get();
 
-    /* JTAG reuses TDI/TDO, which the target-serial bridge may currently drive as a UART.
-     * Force the bridge to drop those pins before we reconfigure them as PIO, otherwise the
-     * UART driver would keep stale ownership of GPIOs we are about to repurpose. */
+    /* JTAG reuses TDI/TDO, which the target-serial bridge may currently drive as a UART and SWO
+     * may currently receive on. Both have to let go before we reconfigure the pins as PIO,
+     * otherwise they keep stale ownership of GPIOs we are about to repurpose - and SWO would go
+     * on believing it owns the UART after its input pin stopped being a UART pin. */
+#if defined(PLATFORM_HAS_TRACESWO)
+    if (swo_current_mode != swo_none) {
+        gdb_out("SWO disabled: JTAG uses TDO\n");
+    }
+    swo_deinit(false);
+#endif
     target_serial_tap_acquire_tdi_tdo();
 
     tap_pio_disable_all_machines(TAP_PIO_SWD);
@@ -220,13 +252,32 @@ void jtagtap_init(void)
     const platform_target_pins_t *target_pins = platform_get_target_pins();
     assert(target_pins != NULL);
 
+    /* Populate the vtable before the board check: the functions bail out while s_jtag_ready is
+     * false, so upstream jtag_scan (which calls jtag_proc right after this) never sees NULL. */
+    s_jtag_ready = false;
+    jtag_proc.jtagtap_reset = jtagtap_reset;
+    jtag_proc.jtagtap_next = jtagtap_next;
+    jtag_proc.jtagtap_tms_seq = jtagtap_tms_seq;
+    jtag_proc.jtagtap_tdi_tdo_seq = jtagtap_tdi_tdo_seq;
+    jtag_proc.jtagtap_tdi_seq = jtagtap_tdi_seq;
+    jtag_proc.jtagtap_cycle = jtagtap_cycle;
+    jtag_proc.tap_idle_cycles = 1;
+
+    /* See swdptap_init: an unidentified board has no usable pin numbers. */
+    if (platform_board_is_identified() == false) {
+        gdb_out("Board not identified (unknown hardware revision straps): JTAG is unavailable\n");
+        return;
+    }
+
     if (target_pins->tms_dir != PIN_NOT_CONNECTED) {
         gpio_init(target_pins->tms_dir);
         gpio_set_dir(target_pins->tms_dir, GPIO_OUT);
         gpio_put(target_pins->tms_dir, true);
     }
 
+    /* Same pad setup as SWD: TCK, TDI and TMS all switch at up to clk_sys / 8. */
     gpio_init(target_pins->tck);
+    gpio_set_slew_rate(target_pins->tck, GPIO_SLEW_RATE_FAST);
     pio_gpio_init(TAP_PIO_JTAG, target_pins->tck);
 
     gpio_init(target_pins->tdo);
@@ -234,16 +285,18 @@ void jtagtap_init(void)
     pio_gpio_init(TAP_PIO_JTAG, target_pins->tdo);
 
     gpio_init(target_pins->tdi);
+    gpio_set_slew_rate(target_pins->tdi, GPIO_SLEW_RATE_FAST);
     pio_gpio_init(TAP_PIO_JTAG, target_pins->tdi);
 
     gpio_init(target_pins->tms);
+    gpio_set_slew_rate(target_pins->tms, GPIO_SLEW_RATE_FAST);
     pio_gpio_init(TAP_PIO_JTAG, target_pins->tms);
 
     pio_clear_instruction_memory(TAP_PIO_JTAG);
 
     const uint32_t pindirs_value = (1U << target_pins->tck) | (1U << target_pins->tdi) | (1U << target_pins->tms);
-    const uint32_t pindirs_mask = (1U << target_pins->tck) | (1U << target_pins->tdi) | (1U << target_pins->tdo) |
-        (1U << target_pins->tms);
+    const uint32_t pindirs_mask =
+        (1U << target_pins->tck) | (1U << target_pins->tdi) | (1U << target_pins->tdo) | (1U << target_pins->tms);
     const uint32_t pins_value = 0;
     const uint32_t pins_mask = (1U << target_pins->tck) | (1U << target_pins->tdi) | (1U << target_pins->tms);
 
@@ -264,6 +317,7 @@ void jtagtap_init(void)
     sm_config_set_out_shift(&prog_config, true, true, JTAG_BITS_PER_BYTE);
     sm_config_set_in_shift(&prog_config, true, true, JTAG_BITS_PER_BYTE);
 
+    tap_pio_set_restart_pc(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, (uint32_t)target_jtag_program.origin);
     pio_sm_init(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, target_jtag_program.origin, &prog_config);
     pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, false);
 
@@ -275,18 +329,14 @@ void jtagtap_init(void)
     sm_config_set_out_shift(&prog_config, true, true, JTAG_BITS_PER_BYTE);
     sm_config_set_in_shift(&prog_config, true, true, JTAG_BITS_PER_BYTE);
 
+    tap_pio_set_restart_pc(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, (uint32_t)target_jtag_program.origin);
     pio_sm_init(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, target_jtag_program.origin, &prog_config);
     pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, false);
 
     platform_max_frequency_set(saved_freq);
 
-    jtag_proc.jtagtap_reset = jtagtap_reset;
-    jtag_proc.jtagtap_next = jtagtap_next;
-    jtag_proc.jtagtap_tms_seq = jtagtap_tms_seq;
-    jtag_proc.jtagtap_tdi_tdo_seq = jtagtap_tdi_tdo_seq;
-    jtag_proc.jtagtap_tdi_seq = jtagtap_tdi_seq;
-    jtag_proc.jtagtap_cycle = jtagtap_cycle;
-    jtag_proc.tap_idle_cycles = 1;
+    s_jtag_ready = true;
+    tap_pio_set_transport(TAP_PIO_TRANSPORT_JTAG);
 
     /* Ensure we're in JTAG mode. Start with a complete SWD reset of at least 50 cycles. */
     jtagtap_cycle(true, false, 51U);
@@ -316,13 +366,26 @@ void jtagtap_init(void)
  * Private Functions
  **********************************************************************************************************************/
 
+static bool jtagtap_is_ready(void)
+{
+    return ((s_jtag_ready) && (tap_pio_get_transport() == TAP_PIO_TRANSPORT_JTAG));
+}
+
 static void jtagtap_reset(void)
 {
+    if (!jtagtap_is_ready()) {
+        return;
+    }
+
     jtagtap_soft_reset();
 }
 
 static bool jtagtap_next(const bool tms, const bool tdi)
 {
+    if (!jtagtap_is_ready()) {
+        return true;
+    }
+
     uint8_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
     uint8_t data_amount = 0;
 
@@ -333,18 +396,20 @@ static bool jtagtap_next(const bool tms, const bool tdi)
     pio_buffer[data_amount++] = TARGET_JTAG_SET_FINAL_NO;
     pio_buffer[data_amount++] = (tdi ? 1 : 0);
 
-    tap_pio_dma_send_uint8(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pio_buffer, data_amount);
-    const bool result = (pio_sm_get_blocking(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ) != 0);
+    uint32_t tdo_word = 0;
+    const bool read_ok =
+        ((tap_pio_dma_send_uint8(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pio_buffer, data_amount)) &&
+            (tap_pio_get_rx_timeout(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, &tdo_word)));
 
     pio_sm_clear_fifos(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
     pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, false);
 
-    return result;
+    return (read_ok && (tdo_word != 0));
 }
 
 static void jtagtap_tms_seq(const uint32_t tms_states, const size_t ticks)
 {
-    if (ticks == 0) {
+    if ((!jtagtap_is_ready()) || (ticks == 0)) {
         return;
     }
 
@@ -372,10 +437,15 @@ static void jtagtap_tms_seq(const uint32_t tms_states, const size_t ticks)
                 ((bit_offset < JTAG_TMS_SEQ_PATTERN_BITS) ? ((tms_states >> bit_offset) & 0xFF) : 0);
         }
 
-        tap_pio_dma_send_recv_uint8(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, pio_buffer, NULL, data_amount, data_bytes);
-        tap_pio_wait_for_tx_stall(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ);
+        const bool stalled = ((tap_pio_dma_send_recv_uint8(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, pio_buffer, NULL,
+                                  data_amount, data_bytes, NULL)) &&
+            (tap_pio_wait_for_tx_stall(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ)));
 
         pio_sm_clear_fifos(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ);
+
+        if (stalled == false) {
+            break;
+        }
 
         issued_ticks += cmd_ticks;
     }
@@ -383,11 +453,11 @@ static void jtagtap_tms_seq(const uint32_t tms_states, const size_t ticks)
     pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, false);
 }
 
-static void jtagtap_tdi_tdo_cmd(
+static bool jtagtap_tdi_tdo_cmd(
     uint8_t *const data_out, const bool final_tms, const uint8_t *const data_in, const size_t ticks)
 {
     if ((ticks == 0) || (ticks > JTAG_MAX_TICKS_PER_CMD)) {
-        return;
+        return false;
     }
 
     uint8_t pio_buffer[TAP_PIO_DMA_BUF_SIZE] = {0};
@@ -412,8 +482,9 @@ static void jtagtap_tdi_tdo_cmd(
 
     data_amount += data_bytes;
 
-    size_t data_out_cnt = tap_pio_dma_send_recv_uint8(
-        TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pio_buffer, data_out, data_amount, data_bytes);
+    uint32_t data_out_cnt = 0;
+    const bool completed = tap_pio_dma_send_recv_uint8(
+        TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pio_buffer, data_out, data_amount, data_bytes, &data_out_cnt);
 
     /* tap_pio_dma_send_recv_uint8 keeps draining the RX FIFO while the TX DMA is busy and
      * may return more reads than data_bytes; surplus bytes are discarded but counted. Clamp
@@ -426,15 +497,27 @@ static void jtagtap_tdi_tdo_cmd(
         data_out[data_out_cnt - 1] >>= (JTAG_BITS_PER_BYTE - (ticks % JTAG_BITS_PER_BYTE));
     }
 
-    tap_pio_wait_for_tx_stall(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
+    /* A recovered SM stalls on its first 'out' at once, so the stall wait alone would report
+     * success after a watchdog timeout; the DMA result has to be folded in. */
+    const bool stalled = ((completed) && (tap_pio_wait_for_tx_stall(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ)));
 
     pio_sm_clear_fifos(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
+
+    return stalled;
 }
 
 static void jtagtap_tdi_tdo_seq(
     uint8_t *const data_out, const bool final_tms, const uint8_t *const data_in, const size_t clock_cycles)
 {
     if (clock_cycles == 0) {
+        return;
+    }
+
+    if (!jtagtap_is_ready()) {
+        /* Behave like an empty chain so jtag_scan terminates with "no devices". */
+        if (data_out != NULL) {
+            memset(data_out, 0xFF, JTAG_TICKS_TO_BYTES(clock_cycles));
+        }
         return;
     }
 
@@ -449,9 +532,13 @@ static void jtagtap_tdi_tdo_seq(
         /* Commands are byte-aligned, so issued_ticks / 8 is the payload offset of this command. */
         const size_t byte_offset = (issued_ticks / JTAG_BITS_PER_BYTE);
 
-        jtagtap_tdi_tdo_cmd(((data_out != NULL) ? &(data_out[byte_offset]) : NULL),
-            (final_tms && (cmd_ticks == remaining_ticks)), ((data_in != NULL) ? &(data_in[byte_offset]) : NULL),
-            cmd_ticks);
+        if (jtagtap_tdi_tdo_cmd(((data_out != NULL) ? &(data_out[byte_offset]) : NULL),
+                (final_tms && (cmd_ticks == remaining_ticks)), ((data_in != NULL) ? &(data_in[byte_offset]) : NULL),
+                cmd_ticks) == false) {
+            /* The watchdog already recovered the state machine; the rest of the sequence would
+             * only time out command after command. */
+            break;
+        }
 
         issued_ticks += cmd_ticks;
     }
@@ -466,7 +553,7 @@ static void jtagtap_tdi_seq(const bool final_tms, const uint8_t *const data_in, 
 
 static void jtagtap_cycle(const bool tms, const bool tdi, const size_t clock_cycles)
 {
-    if (clock_cycles == 0) {
+    if ((!jtagtap_is_ready()) || (clock_cycles == 0)) {
         return;
     }
 
@@ -490,11 +577,15 @@ static void jtagtap_cycle(const bool tms, const bool tdi, const size_t clock_cyc
 
         data_amount += data_bytes;
 
-        tap_pio_dma_send_recv_uint8(
-            TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pio_buffer, NULL, data_amount, data_bytes);
-        tap_pio_wait_for_tx_stall(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
+        const bool stalled = ((tap_pio_dma_send_recv_uint8(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pio_buffer, NULL,
+                                  data_amount, data_bytes, NULL)) &&
+            (tap_pio_wait_for_tx_stall(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ)));
 
         pio_sm_clear_fifos(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
+
+        if (stalled == false) {
+            break;
+        }
 
         remaining_ticks -= cmd_ticks;
     }

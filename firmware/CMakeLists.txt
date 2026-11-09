@@ -77,6 +77,11 @@ pico_set_printf_implementation(MioLink "compiler")
 
 target_compile_definitions(MioLink PRIVATE
     PICO_STDIO_SHORT_CIRCUIT_CLIB_FUNCS=0
+    # Black Magic checks its allocations and reports a failure to GDB; the Pico SDK wrapper would otherwise
+    # panic on the first NULL (pico_malloc/malloc.c) and take the whole probe down.
+    PICO_MALLOC_PANIC=0
+    # A panic reboots the probe in Release and breaks into the debugger in Debug (bmp_platform/platform.c).
+    PICO_PANIC_FUNCTION=miolink_panic
     CONFIG_NUMBER_OF_CORES=${CONFIG_NUMBER_OF_CORES}
     CONFIG_FREERTOS_TICK_RATE_HZ=${CONFIG_FREERTOS_TICK_RATE_HZ}
     CONFIG_GDB_IF_BUFFER_SIZE=${CONFIG_GDB_IF_BUFFER_SIZE}
@@ -100,10 +105,27 @@ configure_file(
         ${CMAKE_CURRENT_LIST_DIR}/headers_template/platform_ident_extra_info.h.in
         ${CMAKE_CURRENT_BINARY_DIR}/platform_ident_extra_info.h)
 
-# Create version header from git tag
-execute_process(COMMAND ${GIT_EXECUTABLE} --git-dir ${CMAKE_CURRENT_LIST_DIR}/../.git describe --tags --always
-        OUTPUT_VARIABLE GIT_MIOLINK_REPO_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE)
+# Create version header from git tag. -C rather than --git-dir: --dirty has to look at the work tree.
+execute_process(COMMAND ${GIT_EXECUTABLE} -C ${CMAKE_CURRENT_LIST_DIR} describe --tags --always --dirty
+        OUTPUT_VARIABLE GIT_MIOLINK_REPO_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 configure_file(${CMAKE_CURRENT_LIST_DIR}/headers_template/git_version.h.in ${CMAKE_CURRENT_BINARY_DIR}/git_version.h)
+
+# Keep the header current between configures, so the version follows commits and local edits without a CMake re-run.
+if(GIT_FOUND)
+    add_custom_target(miolink_git_version ALL
+        COMMAND ${CMAKE_COMMAND}
+            -DGIT_EXECUTABLE=${GIT_EXECUTABLE}
+            -DSOURCE_DIR=${CMAKE_CURRENT_LIST_DIR}
+            -DGIT_BMP_REPO_VERSION=${GIT_BMP_REPO_VERSION}
+            -DGIT_FREERTOS_REPO_VERSION=${GIT_FREERTOS_REPO_VERSION}
+            -DTEMPLATE=${CMAKE_CURRENT_LIST_DIR}/headers_template/git_version.h.in
+            -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/git_version.h
+            -P ${CMAKE_CURRENT_LIST_DIR}/cmake/git_version.cmake
+        BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/git_version.h
+        COMMENT "Refreshing git_version.h"
+        VERBATIM)
+    add_dependencies(MioLink miolink_git_version)
+endif()
 
 message(STATUS "BlackMagic version: ${GIT_BMP_REPO_VERSION}")
 message(STATUS "FreeRTOS-Kernel version: ${GIT_FREERTOS_REPO_VERSION}")
@@ -134,6 +156,15 @@ endif()
 # Add source files
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/src)
 
+# Warnings for MioLink's own sources only: the vendored code is not warning-free and is not ours to fix.
+# The property has to be set here: source properties are scoped to the directory that creates the target.
+file(GLOB_RECURSE MIOLINK_LOCAL_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/src/*.c")
+set(MIOLINK_WARNING_OPTIONS -Wall -Wextra)
+if(MIOLINK_WARNINGS_AS_ERRORS)
+    list(APPEND MIOLINK_WARNING_OPTIONS -Werror)
+endif()
+set_source_files_properties(${MIOLINK_LOCAL_SOURCES} PROPERTIES COMPILE_OPTIONS "${MIOLINK_WARNING_OPTIONS}")
+
 # Link boards library
 target_link_libraries(MioLink PRIVATE
     boards
@@ -151,6 +182,7 @@ target_link_libraries(MioLink PRIVATE
     hardware_dma
     hardware_timer
     hardware_adc
+    hardware_watchdog
 )
 
 # Link Pico SDK middleware libraries
@@ -188,7 +220,7 @@ if(PICO_CYW43_SUPPORTED)
         PICO_CYW43_SUPPORTED=1
         CYW43_LWIP=0
         CYW43_TASK_PRIORITY=1
-        CYW43_TASK_STACK_SIZE=256
+        CYW43_TASK_STACK_SIZE=384
     )
 
     target_link_libraries(MioLink PRIVATE

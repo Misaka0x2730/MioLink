@@ -27,6 +27,7 @@
 #include "general.h"
 
 #include "hardware/pio.h"
+#include "pico/time.h"
 
 /**********************************************************************************************************************
  * Public Definitions
@@ -35,14 +36,14 @@
 #define TAP_PIO_DMA_BUF_SIZE (16) /**< Size of the DMA buffer for PIO operations. */
 
 /**
- * \brief Watchdog timeout, in milliseconds, for a single PIO TAP operation.
+ * \brief Fixed part of the watchdog budget for one PIO TAP operation, in microseconds.
  *
- * Bounds the busy-wait loops in \ref tap_pio_dma_send_recv_uint8 / \ref tap_pio_dma_send_recv_uint32
- * and \ref tap_pio_wait_for_tx_stall. A correctly programmed transfer at the lowest supported
- * SWD/JTAG rates completes well under this bound; expiration indicates a stuck SM or a wrong
- * \c data_amount_to_read and forces the loop to give up instead of hanging the TAP task.
+ * Covers task preemption and the per-command PIO / DMA overhead. The transfer's own duration is
+ * added on top by \ref tap_pio_operation_timeout_us, because the interface clock is
+ * user-selectable down to \c max_interface_freq/65536 - a few hundred Hz - where a full staging
+ * buffer legitimately takes seconds and any fixed bound would abort valid transfers.
  */
-#define TAP_PIO_OPERATION_TIMEOUT_MS (500U)
+#define TAP_PIO_OPERATION_TIMEOUT_BASE_US (500U * 1000U)
 
 /**
  * \brief Maximum number of SWD/JTAG shift ticks carried by one 32-bit PIO FIFO word.
@@ -52,6 +53,13 @@
  * longer sequences are split into multiple words by the caller.
  */
 #define TAP_PIO_MAX_TICKS_PER_TRANSFER (32)
+
+/**
+ * \brief Upper bound on the interface clocks one full staging buffer can request.
+ *
+ * Used to size the watchdog budget without threading a per-call tick count through every helper.
+ */
+#define TAP_PIO_MAX_TICKS_PER_BUFFER (TAP_PIO_DMA_BUF_SIZE * TAP_PIO_MAX_TICKS_PER_TRANSFER)
 
 /**********************************************************************************************************************
  * Public Types
@@ -66,34 +74,18 @@ typedef enum {
     TAP_PIO_SM_JTAG_TMS_SEQ = 1,     /**< State machine slot for the JTAG TMS shift program. */
 } tap_pio_sm_t;
 
+/**
+ * \brief Transport whose programs currently occupy the TAP PIO block.
+ */
+typedef enum {
+    TAP_PIO_TRANSPORT_NONE = 0, /**< No transport has programmed the block yet. */
+    TAP_PIO_TRANSPORT_SWD,      /**< \c swdptap_init ran last; SM0 executes the SWD programs. */
+    TAP_PIO_TRANSPORT_JTAG,     /**< \c jtagtap_init ran last; SM0/SM1 execute the JTAG program. */
+} tap_pio_transport_t;
+
 /**********************************************************************************************************************
  * Public Functions
  **********************************************************************************************************************/
-
-/**
- * \brief Busy-wait until the TX stall sticky flag is set for a state machine.
- *
- * Clears the sticky flag first, then polls until the TX FIFO is full and the SM is stalled on TX.
- *
- * \param[in] pio PIO block instance.
- * \param[in] sm  State machine index.
- */
-static inline void tap_pio_wait_for_tx_stall(PIO pio, uint32_t sm)
-{
-    check_pio_param(pio);
-    check_sm_param(sm);
-
-    pio->fdebug = (1UL << (PIO_FDEBUG_TXSTALL_LSB + sm));
-    const uint32_t timeout_start_ms = platform_time_ms();
-    while ((pio->fdebug & (1UL << (PIO_FDEBUG_TXSTALL_LSB + sm))) == 0) {
-        /* spin until PIO reports TX stall, bounded by TAP_PIO_OPERATION_TIMEOUT_MS so a stuck
-         * SM cannot hang the TAP task indefinitely. */
-        if ((platform_time_ms() - timeout_start_ms) >= TAP_PIO_OPERATION_TIMEOUT_MS) {
-            assert(false);
-            break;
-        }
-    }
-}
 
 /**
  * \brief Bypass input synchronizers for one GPIO used as a PIO input.
@@ -140,14 +132,126 @@ static inline uint32_t tap_pio_get_irq0_status(PIO pio)
  **********************************************************************************************************************/
 
 /**
+ * \brief Watchdog budget for one PIO TAP operation, in microseconds.
+ *
+ * \ref TAP_PIO_OPERATION_TIMEOUT_BASE_US plus the time a full staging buffer needs at the
+ * programmed interface frequency, so lowering the SWD/JTAG clock cannot turn a valid transfer into
+ * a timeout. Cached and refreshed by \ref tap_pio_set_sm_freq, since the polling loops read it
+ * several times per transaction.
+ *
+ * \return Budget in microseconds, to be compared against a \c time_us_32 delta.
+ */
+uint32_t tap_pio_operation_timeout_us(void);
+
+/**
+ * \brief Recovery hook type; see \ref tap_pio_set_recover_hook.
+ */
+typedef void (*tap_pio_recover_hook_t)(void);
+
+/**
+ * \brief Record which transport programmed the TAP PIO block last.
+ *
+ * SWD and JTAG share the block and each init clears its instruction memory, so the other transport's
+ * entry points must refuse to run until their own init has programmed it again.
+ *
+ * \param[in] transport Transport whose init just completed.
+ */
+void tap_pio_set_transport(tap_pio_transport_t transport);
+
+/**
+ * \brief Transport that programmed the TAP PIO block last.
+ *
+ * \return Value recorded by \ref tap_pio_set_transport; \ref TAP_PIO_TRANSPORT_NONE before the first init.
+ */
+tap_pio_transport_t tap_pio_get_transport(void);
+
+/**
+ * \brief Claim every state machine of \a pio for the TAP, once.
+ *
+ * The TAP owns the whole block: it clears its instruction memory and reprograms all dividers, so
+ * no other SDK user (e.g. the CYW43 PIO SPI on Pico W) may be handed a machine on it. Claiming
+ * all four machines makes \c pio_claim_free_sm_and_add_program_for_gpio_range skip the block
+ * regardless of the SDK's search order. Call before any other PIO user initialises.
+ *
+ * \param[in] pio PIO block instance.
+ */
+void tap_pio_claim_block(PIO pio);
+
+/**
+ * \brief Return a stuck PIO state machine to a known state.
+ *
+ * Stops the SM, drains both FIFOs, runs \c pio_sm_restart (clears the shift counters, delay,
+ * latched \c EXEC instruction and IRQ wait; X/Y and the PC are left alone), restarts the clock
+ * divider, jumps the PC back to the entry point registered by \ref tap_pio_set_restart_pc, then
+ * calls the transport's recovery hook (\ref tap_pio_set_recover_hook) while the SM is still
+ * stopped. The SM's enable state is preserved, since SWD keeps its machine running between
+ * commands while JTAG does not.
+ *
+ * \param[in] pio PIO block instance.
+ * \param[in] sm  State machine index.
+ */
+void tap_pio_recover_sm(PIO pio, uint32_t sm);
+
+/**
+ * \brief Register a transport callback run by \ref tap_pio_recover_sm after the PC jump.
+ *
+ * The transport uses it to force its pins and any cached pin state (e.g. the SWDIO direction
+ * cache) back to the post-init baseline, since a recovery can interrupt a command half-way.
+ *
+ * \param[in] pio  PIO block instance.
+ * \param[in] sm   State machine index.
+ * \param[in] hook Callback, or \c NULL to clear.
+ */
+void tap_pio_set_recover_hook(PIO pio, uint32_t sm, tap_pio_recover_hook_t hook);
+
+/**
+ * \brief Register the instruction \ref tap_pio_recover_sm jumps to for a state machine.
+ *
+ * Call from the transport's init (\c swdptap_init / \c jtagtap_init) with the same program entry
+ * point passed to \c pio_sm_init. Defaults to 0 when never set.
+ *
+ * \param[in] pio PIO block instance.
+ * \param[in] sm  State machine index.
+ * \param[in] pc  Program-memory address to resume from after a recovery.
+ */
+void tap_pio_set_restart_pc(PIO pio, uint32_t sm, uint32_t pc);
+
+/**
+ * \brief Busy-wait until the TX stall sticky flag is set for a state machine.
+ *
+ * Clears the sticky flag first, then polls until the SM stalls on an empty TX FIFO. On expiry of
+ * \ref tap_pio_operation_timeout_us the SM is recovered rather than left wedged.
+ *
+ * \param[in] pio PIO block instance.
+ * \param[in] sm  State machine index.
+ * \return \c true when the stall was observed; \c false on timeout, after recovering the SM.
+ */
+bool tap_pio_wait_for_tx_stall(PIO pio, uint32_t sm);
+
+/**
+ * \brief Read one word from a state machine's RX FIFO, bounded by the TAP watchdog budget.
+ *
+ * Replaces \c pio_sm_get_blocking on the TAP paths: an unbounded read lets a wedged SM hang the
+ * GDB task forever.
+ *
+ * \param[in]  pio   PIO block instance.
+ * \param[in]  sm    State machine index.
+ * \param[out] value Receives the word read; set to 0 on timeout.
+ * \return \c true when a word was read; \c false on timeout, after recovering the SM.
+ */
+bool tap_pio_get_rx_timeout(PIO pio, uint32_t sm, uint32_t *value);
+
+/**
  * \brief DMA-transfer 32-bit words from RAM into a PIO TX FIFO (blocking).
  *
  * \param[in] pio          PIO block instance.
  * \param[in] sm           State machine index driving the TX FIFO.
  * \param[in] buffer_send  Source buffer; must not be \c NULL.
  * \param[in] data_amount  Number of 32-bit words to send; must be greater than 0 and at most \ref TAP_PIO_DMA_BUF_SIZE.
+ * \return \c true when the DMA drained; \c false when the watchdog fired and the SM was recovered,
+ *         in which case the caller must not wait for the results of this command.
  */
-void tap_pio_dma_send_uint32(PIO pio, uint32_t sm, const uint32_t *buffer_send, const uint32_t data_amount);
+bool tap_pio_dma_send_uint32(PIO pio, uint32_t sm, const uint32_t *buffer_send, const uint32_t data_amount);
 
 /**
  * \brief DMA-send 32-bit words to PIO TX while draining the RX FIFO (blocking).
@@ -159,12 +263,13 @@ void tap_pio_dma_send_uint32(PIO pio, uint32_t sm, const uint32_t *buffer_send, 
  * \param[in]  data_amount         Number of 32-bit words to DMA to TX; must be greater than 0 and
  *                                 at most \ref TAP_PIO_DMA_BUF_SIZE.
  * \param[in]  data_amount_to_read Maximum number of RX words to store in \a buffer_recv.
- * \return Number of 32-bit words read from the RX FIFO. May exceed \a data_amount_to_read because the
- *         loop keeps draining the RX FIFO while the TX DMA channel is busy; surplus words are discarded
- *         (not written to \a buffer_recv).
+ * \param[out] received            Number of 32-bit words read from the RX FIFO; may be \c NULL. Can
+ *                                 exceed \a data_amount_to_read because the loop keeps draining the
+ *                                 RX FIFO while the TX DMA is busy; surplus words are discarded.
+ * \return \c true when the transfer completed; \c false when the watchdog fired and the SM was recovered.
  */
-uint32_t tap_pio_dma_send_recv_uint32(PIO pio, uint32_t sm, const uint32_t *buffer_send, uint32_t *buffer_recv,
-    const uint32_t data_amount, const uint32_t data_amount_to_read);
+bool tap_pio_dma_send_recv_uint32(PIO pio, uint32_t sm, const uint32_t *buffer_send, uint32_t *buffer_recv,
+    const uint32_t data_amount, const uint32_t data_amount_to_read, uint32_t *received);
 
 /**
  * \brief DMA-transfer bytes from RAM into a PIO TX FIFO (blocking).
@@ -173,8 +278,9 @@ uint32_t tap_pio_dma_send_recv_uint32(PIO pio, uint32_t sm, const uint32_t *buff
  * \param[in] sm           State machine index.
  * \param[in] buffer_send  Source buffer; must not be \c NULL.
  * \param[in] data_amount  Byte count; must be greater than 0 and at most \ref TAP_PIO_DMA_BUF_SIZE.
+ * \return \c true when the DMA drained; \c false when the watchdog fired and the SM was recovered.
  */
-void tap_pio_dma_send_uint8(PIO pio, uint32_t sm, const uint8_t *buffer_send, uint32_t data_amount);
+bool tap_pio_dma_send_uint8(PIO pio, uint32_t sm, const uint8_t *buffer_send, uint32_t data_amount);
 
 /**
  * \brief DMA-send bytes to PIO TX while draining the RX FIFO (blocking).
@@ -187,12 +293,12 @@ void tap_pio_dma_send_uint8(PIO pio, uint32_t sm, const uint8_t *buffer_send, ui
  * \param[out] buffer_recv         Optional buffer for captured RX bytes; may be \c NULL to discard.
  * \param[in]  data_amount         Bytes to DMA to TX; must be greater than 0 and at most \ref TAP_PIO_DMA_BUF_SIZE.
  * \param[in]  data_amount_to_read Maximum number of RX bytes to store in \a buffer_recv.
- * \return Number of RX FIFO reads performed. May exceed \a data_amount_to_read because the loop keeps
- *         draining the RX FIFO while the TX DMA channel is busy; surplus bytes are discarded (not
- *         written to \a buffer_recv).
+ * \param[out] received            Number of RX FIFO reads performed; may be \c NULL. Can exceed
+ *                                 \a data_amount_to_read (see \ref tap_pio_dma_send_recv_uint32).
+ * \return \c true when the transfer completed; \c false when the watchdog fired and the SM was recovered.
  */
-uint32_t tap_pio_dma_send_recv_uint8(PIO pio, uint32_t sm, const uint8_t *buffer_send, uint8_t *buffer_recv,
-    uint32_t data_amount, uint32_t data_amount_to_read);
+bool tap_pio_dma_send_recv_uint8(PIO pio, uint32_t sm, const uint8_t *buffer_send, uint8_t *buffer_recv,
+    uint32_t data_amount, uint32_t data_amount_to_read, uint32_t *received);
 
 /**
  * \brief Set a state machine clock divider from a desired frequency and hardware limits.

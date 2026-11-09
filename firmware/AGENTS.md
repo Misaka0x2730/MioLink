@@ -74,6 +74,7 @@ Other common options:
 - `-DCONFIG_ENABLE_SEGGER_RTT=ON/OFF` (firmware self-debug via Segger RTT; distinct from BMP target-RTT proxy, which is always compiled in).
 - `-DCONFIG_ENABLE_SEGGER_SYSVIEW=ON/OFF`; meaningful in debug builds and only enabled for single-core builds.
 - `-DBMP_TARGET_<FAMILY>=ON/OFF` from `firmware/cmake/bmp_targets.cmake` to reduce included Black Magic target families.
+- `-DMIOLINK_WARNINGS_AS_ERRORS=ON` turns warnings in `firmware/src` into errors; CI builds with it.
 
 Successful builds produce `MioLink.uf2` in the selected build directory. Flashing requires BOOTSEL/USB mass-storage or another explicit user-approved flashing method; do not flash hardware unless asked.
 
@@ -257,8 +258,8 @@ If hardware validation is not possible, say exactly what was built and what rema
   - USB TinyUSB task runs on core 0 when affinity is enabled.
   - Target UART and SWO trace tasks run on core 0.
   - GDB task runs on core 1 in dual-core builds.
-  - Timer service task is pinned to core 0.
-  - CYW43 driver task (created by `pico_cyw43_arch_sys_freertos` on Wi-Fi boards) runs at priority 1 with a 256-word stack (`CYW43_TASK_PRIORITY` / `CYW43_TASK_STACK_SIZE` in `firmware/CMakeLists.txt`); no explicit core affinity is set, so the FreeRTOS-SMP scheduler may place it on either core.
+  - Timer service task is pinned to core 0. Its application timer feeds the hardware watchdog (`PLATFORM_WATCHDOG_TIMEOUT_MS`), so timer callbacks must not block. Code that hands control to the bootrom must first enter a critical section on core 0 and then call `watchdog_disable()`: the bootrom reboots through the watchdog after a short delay, and a running timer task would keep feeding it, so the reboot never happens.
+  - CYW43 driver task (created by `platform_cyw43_init` through `async_context_freertos_init` on Wi-Fi boards) runs at priority 1 with a 384-word stack (`CYW43_TASK_PRIORITY` / `CYW43_TASK_STACK_SIZE` in `firmware/CMakeLists.txt`) and is pinned to core 0 in dual-core builds. The driver bring-up triggered by the first LED change runs on this stack and takes about 1 KiB of it in Debug builds.
 - Do not block the TinyUSB task or hold off interrupts around USB/CDC paths.
 - Be careful with DMA channel and IRQ sharing:
   - `DMA_IRQ_0` is shared by target UART and SWO trace.
@@ -294,7 +295,7 @@ If hardware validation is not possible, say exactly what was built and what rema
 
 - Upstream Black Magic code lives in `firmware/external/blackmagic`.
 - Local replacements/adapters live in `firmware/src/bmp_general`, `firmware/src/bmp_platform`, `firmware/src/bmp_tap`, and `firmware/src/bmp_rtt_swo`.
-- `firmware/external/external.cmake` intentionally excludes upstream `adiv5_swd.c`, `adiv5_jtag.c`, and `swdptap_generic.c` and uses local RP2040/PIO implementations instead.
+- `firmware/external/external.cmake` intentionally excludes upstream `adiv5_swd.c`, `adiv5_jtag.c`, `swdptap_generic.c`, and `jtagtap_generic.c` and uses local RP2040/PIO implementations instead.
 - Keep `GDB_PACKET_BUFFER_SIZE`, platform macros, and `BMP_TARGET_*` feature definitions consistent with Black Magic expectations.
 
 ## When Unsure

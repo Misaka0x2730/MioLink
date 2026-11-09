@@ -99,7 +99,7 @@ extern "C" {
 #endif
 
 #if !defined(CFG_TUD_CDC_TX_BUFSIZE)
-#define CFG_TUD_CDC_TX_BUFSIZE 4096
+#define CFG_TUD_CDC_TX_BUFSIZE 2048
 #endif
 
 // Vendor FIFO size of TX and RX

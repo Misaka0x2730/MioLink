@@ -80,7 +80,8 @@ set pindirs, 0 side 1 [2]                   ; set TMS direction to input and a r
 
     mov x, isr side 0 [1]                   ; save ISR content to X register to check the ACK later
                                             ; and a falling edge on TCK
-    push                                    ; push isr content to RX FIFO for the case when cycle counter < 32 (autopush threshold)
+    push                                    ; push isr content to RX FIFO for the case when
+                                            ; cycle counter < 32 (autopush threshold)
     out pc, 32                              ; wait for next command
 
 

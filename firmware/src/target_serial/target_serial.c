@@ -35,6 +35,7 @@
 #include "platform_timing.h"
 
 #include "FreeRTOS.h"
+#include "semphr.h"
 #include "task.h"
 
 #include "tusb.h"
@@ -49,6 +50,7 @@
 
 #if defined(ENABLE_RTT)
 #include "rtt.h"
+#include "rtt_if_ex.h"
 #endif
 
 /**********************************************************************************************************************
@@ -58,8 +60,8 @@
 #define TARGET_SERIAL_UART_RX_INT_FIFO_LEVEL \
     (UART_BRIDGE_DEFAULT_RX_INT_FIFO_LEVEL) /**< UART RX FIFO trigger level used in IRQ mode. */
 
-#define TARGET_SERIAL_UART_DMA_RX_TOTAL_BUFFERS_SIZE (16 * 1024) /**< Total RX DMA staging area, in bytes. */
-#define TARGET_SERIAL_UART_DMA_RX_NUMBER_OF_BUFFERS  (32)        /**< Number of DMA RX ring buffers. */
+#define TARGET_SERIAL_UART_DMA_RX_TOTAL_BUFFERS_SIZE (8 * 1024) /**< Total RX DMA staging area, in bytes. */
+#define TARGET_SERIAL_UART_DMA_RX_NUMBER_OF_BUFFERS  (32)       /**< Number of DMA RX ring buffers. */
 #define TARGET_SERIAL_UART_DMA_RX_BUFFER_SIZE       \
     (TARGET_SERIAL_UART_DMA_RX_TOTAL_BUFFERS_SIZE / \
         TARGET_SERIAL_UART_DMA_RX_NUMBER_OF_BUFFERS) /**< Single RX buffer size. */
@@ -86,6 +88,13 @@
     (UART_BRIDGE_DEFAULT_TX_DMA_CHECK_FINISHED_PERIOD_MS) /**< Polling period for TX-finished check, ms. */
 
 #define TARGET_SERIAL_TASK_NOTIFY_WAIT_PERIOD (portMAX_DELAY) /**< FreeRTOS task notify wait period. */
+
+/**
+ * \brief Baud rate applied when the host sends an unusable \c bit_rate (some terminals send 0 on open).
+ */
+#define TARGET_SERIAL_DEFAULT_BAUDRATE (115200U)
+#define TARGET_SERIAL_MIN_DATA_BITS    (5U) /**< PL011 word length lower bound. */
+#define TARGET_SERIAL_MAX_DATA_BITS    (8U) /**< PL011 word length upper bound. */
 
 /**********************************************************************************************************************
  * Private Types
@@ -145,9 +154,40 @@ static volatile bool tdi_tdo_held_by_tap = false;
 
 static TaskHandle_t usb_uart_task = NULL; /**< Handle of the target-serial worker FreeRTOS task. */
 
-#if defined(ENABLE_RTT)
-extern void rtt_serial_receive_callback(void);
-#endif
+/**
+ * \brief Line coding most recently programmed into the UART by \ref serial_update_config.
+ *
+ * Hosts resend SET_LINE_CODING with unchanged values (macOS when pyserial changes a timeout above 230400 baud);
+ * reprogramming the UART for them resets it and drops the bytes in flight, so only real changes are applied.
+ */
+static cdc_line_coding_t s_applied_line_coding = {0};
+
+/**
+ * \brief UART that \ref s_applied_line_coding was programmed into; \c NULL after a failed or undone configure.
+ */
+static uart_inst_t *s_applied_uart = NULL;
+
+/**
+ * \brief Set when the UART sink was refused by a full CDC IN FIFO; cleared when the next IN packet leaves.
+ */
+static volatile bool s_usb_tx_stalled = false;
+
+/**
+ * \brief Serialises the "space check + write + flush" sequence of \ref target_serial_send_to_usb.
+ *
+ * The target-serial CDC has several writers on both cores (UART sink, SWO decoder, RTT up-channel,
+ * BMP debug output); TinyUSB's FIFO is not atomic across a separate availability check, and a
+ * partial write followed by a full retry would duplicate the prefix.
+ *
+ * Lock order: the bridge sinks run under the bridge mutex and take this one inside it; nothing that
+ * holds this mutex calls back into the bridge.
+ */
+static SemaphoreHandle_t s_usb_write_mutex = NULL;
+
+/**
+ * \brief Bytes truncated because the target-serial CDC IN FIFO was full; updated under \ref s_usb_write_mutex.
+ */
+static volatile uint32_t s_usb_dropped_bytes = 0;
 
 /**********************************************************************************************************************
  * Private Functions Prototypes
@@ -192,7 +232,20 @@ static void serial_on_rx_active(uart_bridge_ctx_t *ctx);
 static bool serial_on_release_request(uart_bridge_ctx_t *ctx);
 
 /**
- * \brief Apply a new CDC line coding to the bound UART, switching binding (MAIN ↔ TDI/TDO) if needed.
+ * \brief Bridge veto hook: refuse the TDI/TDO UART while the JTAG TAP holds those pins.
+ *
+ * Runs under the bridge mutex. \ref target_serial_tap_acquire_tdi_tdo raises the lockout before it
+ * takes that mutex, so a claim that gets the mutex later always sees the lockout, and one that got
+ * it earlier is torn down by the TAP before the pins are switched to PIO.
+ *
+ * \param[in,out] ctx  Bridge context (unused).
+ * \param[in]     uart UART about to be bound.
+ * \return \c false for \c TARGET_SERIAL_UART_TDI_TDO while the lockout is in effect; \c true otherwise.
+ */
+static bool serial_claim_allowed(uart_bridge_ctx_t *ctx, uart_inst_t *uart);
+
+/**
+ * \brief Apply a new CDC line coding to the bound UART, switching binding (MAIN <-> TDI/TDO) if needed.
  *
  * \param[in] line_coding USB CDC line-coding descriptor from the host.
  */
@@ -273,6 +326,7 @@ static const uart_bridge_config_t s_serial_cfg = {
     .tx_source = serial_tx_source,
     .on_rx_active = serial_on_rx_active,
     .on_release_request = serial_on_release_request,
+    .claim_allowed = serial_claim_allowed,
     .bindings = s_serial_bindings,
     .bindings_count = SERIAL_BINDING_COUNT,
     .timer_name = "SERIAL_UART_RX",
@@ -290,12 +344,21 @@ static uart_bridge_sink_result_e serial_sink(
     if (target_serial_send_to_usb(data, len, flush, allow_drop)) {
         return UART_BRIDGE_SINK_OK;
     }
+    /* The FIFO just refused a whole chunk, so packets are still queued and a later completion will see this flag. */
+    s_usb_tx_stalled = true;
     return UART_BRIDGE_SINK_STALL;
 }
 
 static size_t serial_tx_source(uart_bridge_ctx_t *ctx, uint8_t *dst, size_t cap)
 {
     (void)ctx;
+#if defined(ENABLE_RTT)
+    /* With the RTT proxy on, host bytes belong to the RTT down-channel; TX_COMPLETE reaches this
+     * source directly, so leave them in the CDC FIFO for serial_process_usb_rx. */
+    if (rtt_enabled) {
+        return 0;
+    }
+#endif
     if (tud_cdc_n_available(USB_CDC_TARGET_SERIAL) == 0) {
         return 0;
     }
@@ -322,6 +385,12 @@ static bool serial_on_release_request(uart_bridge_ctx_t *ctx)
         xTaskNotify(usb_uart_task, USB_CDC_NOTIF_DUMMY, eSetBits);
     }
     return true;
+}
+
+static bool serial_claim_allowed(uart_bridge_ctx_t *ctx, uart_inst_t *uart)
+{
+    (void)ctx;
+    return ((uart != TARGET_SERIAL_UART_TDI_TDO) || (tdi_tdo_held_by_tap == false));
 }
 
 static void serial_update_config(cdc_line_coding_t *line_coding)
@@ -352,23 +421,43 @@ static void serial_update_config(cdc_line_coding_t *line_coding)
         break;
     }
 
-    uint8_t data_bits = 8;
-    if (line_coding->data_bits <= 8) {
+    /* The SDK parameter checks are compiled out: bit_rate == 0 would divide by zero in
+     * uart_set_baudrate and a word length below 5 would underflow LCR_H.WLEN. */
+    uint32_t baudrate = line_coding->bit_rate;
+    if (baudrate == 0U) {
+        baudrate = TARGET_SERIAL_DEFAULT_BAUDRATE;
+    }
+
+    uint8_t data_bits = TARGET_SERIAL_MAX_DATA_BITS;
+    if ((line_coding->data_bits >= TARGET_SERIAL_MIN_DATA_BITS) &&
+        (line_coding->data_bits <= TARGET_SERIAL_MAX_DATA_BITS)) {
         data_bits = line_coding->data_bits;
     }
 
     uart_inst_t *const desired_uart =
         ((use_uart_on_tdi_tdo) && (!tdi_tdo_held_by_tap)) ? TARGET_SERIAL_UART_TDI_TDO : TARGET_SERIAL_UART_MAIN;
 
-    /* NO_FORCE: never evict the SWO owner; if it currently holds the contested UART
-     * we will retry from the polling section of target_serial_thread.  The bridge
-     * handles GPIO + UART-IRQ install/remove during the transition based on the
-     * binding declared in s_serial_cfg.bindings[]. */
+    /* Same UART, same coding: nothing to do. A teardown by the TAP or SWO clears s_serial_ctx.uart,
+     * so the comparison fails and the UART is programmed again. */
+    if ((s_serial_ctx.uart == desired_uart) && (s_applied_uart == desired_uart) &&
+        (memcmp(&s_applied_line_coding, line_coding, sizeof(*line_coding)) == 0)) {
+        return;
+    }
+
+    /* NO_FORCE: never evict the SWO owner; if it currently holds the contested UART we retry from
+     * the polling section of target_serial_thread. A TAP lockout raised after the desired_uart
+     * read is caught by serial_claim_allowed under the bridge mutex. */
     if (!uart_bridge_try_claim(&s_serial_ctx, desired_uart, UART_BRIDGE_CLAIM_NO_FORCE)) {
         return;
     }
 
-    uart_bridge_configure_uart(&s_serial_ctx, line_coding->bit_rate, data_bits, stop_bits, parity);
+    /* A false return means the claim was undone meanwhile; the polling section rebinds. */
+    if (uart_bridge_configure_uart(&s_serial_ctx, baudrate, data_bits, stop_bits, parity)) {
+        s_applied_uart = desired_uart;
+        s_applied_line_coding = *line_coding;
+    } else {
+        s_applied_uart = NULL;
+    }
 }
 
 static void serial_process_usb_rx(void)
@@ -406,10 +495,13 @@ static void target_serial_thread(void *params)
                 }
             }
 
-            if ((notification_value & USB_CDC_NOTIF_SERIAL_RX_TIMEOUT) && (s_serial_ctx.rx_ongoing != false)) {
+            if (notification_value & USB_CDC_NOTIF_SERIAL_RX_TIMEOUT) {
+                /* INT mode: a burst shorter than the FIFO trigger raises only the timeout IRQ,
+                 * so rx_ongoing is not set yet and the finish must run unconditionally (it also
+                 * re-arms the timeout IRQ the ISR masked). DMA mode sets rx_ongoing in the ISR. */
                 if (s_serial_ctx.rx_use_dma == false) {
                     uart_bridge_rx_int_finish(&s_serial_ctx);
-                } else {
+                } else if (s_serial_ctx.rx_ongoing != false) {
                     uart_bridge_rx_dma_finish_receiving(&s_serial_ctx);
                 }
             }
@@ -429,10 +521,6 @@ static void target_serial_thread(void *params)
 
                 s_serial_ctx.tx_ongoing = false;
                 s_serial_ctx.tx_dma_finished = false;
-
-                if (tud_cdc_n_available(USB_CDC_TARGET_SERIAL) > 0) {
-                    serial_process_usb_rx();
-                }
             } else {
                 wait_time = PLATFORM_MS_TO_TICKS(TARGET_SERIAL_UART_DMA_TX_CHECK_FINISHED_PERIOD_MS);
             }
@@ -444,6 +532,14 @@ static void target_serial_thread(void *params)
             cdc_line_coding_t line_coding = {0};
             tud_cdc_n_get_line_coding(USB_CDC_TARGET_SERIAL, &line_coding);
             serial_update_config(&line_coding);
+        }
+
+        /* Host bytes can be left in the CDC FIFO without a pending USB_RX_AVAILABLE edge: the
+         * edge is dropped while tx_ongoing, and a reconfigure / rebind clears tx_ongoing behind
+         * the TX state machine. TinyUSB raises no new RX callback while its FIFO is full, so
+         * poll once per iteration whenever the TX path is idle. */
+        if ((s_serial_ctx.tx_ongoing == false) && (tud_cdc_n_available(USB_CDC_TARGET_SERIAL) > 0)) {
+            serial_process_usb_rx();
         }
 
         target_serial_update_led();
@@ -462,9 +558,10 @@ bool target_serial_get_dtr(void)
 void target_serial_update_led(void)
 {
     if (tud_cdc_n_connected(USB_CDC_TARGET_SERIAL) == false) {
-        platform_set_serial_state(false);
+        platform_set_serial_activity(PLATFORM_SERIAL_SOURCE_TARGET_UART, false);
     } else {
-        platform_set_serial_state(s_serial_ctx.rx_ongoing || s_serial_ctx.tx_ongoing);
+        platform_set_serial_activity(
+            PLATFORM_SERIAL_SOURCE_TARGET_UART, ((s_serial_ctx.rx_ongoing) || (s_serial_ctx.tx_ongoing)));
     }
 }
 
@@ -481,15 +578,23 @@ uint32_t target_serial_read(uint8_t *data, const uint32_t buffer_size)
 bool target_serial_send_to_usb(uint8_t *data, const size_t len, bool flush, const bool allow_drop_buffer)
 {
     bool result = false;
-    const uint32_t write_available = tud_cdc_n_write_available(USB_CDC_TARGET_SERIAL);
 
     if (target_serial_get_dtr() == USB_CDC_DTR_DEASSERTED) {
         return true;
     }
 
+    /* Task context only. The mutex makes the availability check and the write one step, so a
+     * no-drop caller either gets the whole frame in or nothing (never a partial prefix). */
+    if (s_usb_write_mutex != NULL) {
+        xSemaphoreTake(s_usb_write_mutex, portMAX_DELAY);
+    }
+
+    const uint32_t write_available = tud_cdc_n_write_available(USB_CDC_TARGET_SERIAL);
+
     if (write_available < len) {
         if (allow_drop_buffer) {
             tud_cdc_n_write(USB_CDC_TARGET_SERIAL, data, write_available);
+            s_usb_dropped_bytes += (uint32_t)(len - write_available);
             result = true;
         }
     } else if (len > 0) {
@@ -501,6 +606,10 @@ bool target_serial_send_to_usb(uint8_t *data, const size_t len, bool flush, cons
 
     if ((result) && (flush)) {
         tud_cdc_n_write_flush(USB_CDC_TARGET_SERIAL);
+    }
+
+    if (s_usb_write_mutex != NULL) {
+        xSemaphoreGive(s_usb_write_mutex);
     }
 
     return result;
@@ -519,21 +628,50 @@ bool target_serial_uart_on_tdi_tdo_is_used(void)
     return use_uart_on_tdi_tdo;
 }
 
+bool target_serial_uart_on_tdi_tdo_is_active(void)
+{
+    return (s_serial_ctx.uart == TARGET_SERIAL_UART_TDI_TDO);
+}
+
+void target_serial_get_rx_errors(uart_bridge_rx_errors_t *errors)
+{
+    uart_bridge_get_rx_errors(&s_serial_ctx, errors);
+}
+
+uint32_t target_serial_get_usb_dropped(void)
+{
+    return s_usb_dropped_bytes;
+}
+
+bool target_serial_tap_holds_tdi_tdo(void)
+{
+    return tdi_tdo_held_by_tap;
+}
+
+void target_serial_request_rebind(void)
+{
+    if (usb_uart_task != NULL) {
+        xTaskNotify(usb_uart_task, USB_CDC_NOTIF_DUMMY, eSetBits);
+    }
+}
+
+void target_serial_request_usb_rx_poll(void)
+{
+    if (usb_uart_task != NULL) {
+        xTaskNotify(usb_uart_task, USB_CDC_NOTIF_USB_RX_AVAILABLE, eSetBits);
+    }
+}
+
 void target_serial_tap_acquire_tdi_tdo(void)
 {
-    /* Assert the lockout first so any concurrent serial-task iteration that re-evaluates
-     * desired_uart after this point will resolve to MAIN, preventing it from re-claiming
-     * TDI/TDO once we drop our hold below. */
+    /* Assert the lockout first: serial_update_config re-checks it after every claim, so any
+     * claim of TDI/TDO that completes after this store undoes itself. */
     tdi_tdo_held_by_tap = true;
 
-    /* Detach UART hardware + return TDI/TDO GPIOs to SIO only if we still hold them.
-     * If the serial task has already swapped us to MAIN, the TDI/TDO slot is unowned and
-     * deinit would mistakenly tear down MAIN.  uart_bridge_get_owner takes the bridge
-     * mutex, which also acts as a cross-core memory barrier publishing the lockout write
-     * above before any subsequent claim by the serial task. */
-    if (uart_bridge_get_owner(TARGET_SERIAL_UART_TDI_TDO) == &s_serial_ctx) {
-        uart_bridge_deinit_uart(&s_serial_ctx);
-    }
+    /* Detach the UART and return TDI/TDO to SIO only if we still hold that UART. The check and
+     * the teardown share the bridge mutex, so a serial task that already swapped to MAIN cannot
+     * get MAIN torn down instead. */
+    (void)uart_bridge_deinit_uart_if_bound(&s_serial_ctx, TARGET_SERIAL_UART_TDI_TDO);
 
     /* Wake the serial task so it picks up MAIN without waiting for the polling timeout. */
     if (usb_uart_task != NULL) {
@@ -560,10 +698,19 @@ void target_serial_init(void)
     const platform_target_pins_t *const target_pins = platform_get_target_pins();
     assert(target_pins != NULL);
 
-    s_serial_bindings[SERIAL_BINDING_MAIN].pins[UART_BRIDGE_BINDING_PIN_TX].gpio = (int)target_pins->uart_tx;
-    s_serial_bindings[SERIAL_BINDING_MAIN].pins[UART_BRIDGE_BINDING_PIN_RX].gpio = (int)target_pins->uart_rx;
-    s_serial_bindings[SERIAL_BINDING_TDI_TDO].pins[UART_BRIDGE_BINDING_PIN_TX].gpio = (int)target_pins->tdo;
-    s_serial_bindings[SERIAL_BINDING_TDI_TDO].pins[UART_BRIDGE_BINDING_PIN_RX].gpio = (int)target_pins->tdi;
+    s_serial_bindings[SERIAL_BINDING_MAIN].pins[UART_BRIDGE_BINDING_PIN_TX].gpio =
+        PLATFORM_PIN_TO_GPIO(target_pins->uart_tx);
+    s_serial_bindings[SERIAL_BINDING_MAIN].pins[UART_BRIDGE_BINDING_PIN_RX].gpio =
+        PLATFORM_PIN_TO_GPIO(target_pins->uart_rx);
+    s_serial_bindings[SERIAL_BINDING_TDI_TDO].pins[UART_BRIDGE_BINDING_PIN_TX].gpio =
+        PLATFORM_PIN_TO_GPIO(target_pins->tdi);
+    s_serial_bindings[SERIAL_BINDING_TDI_TDO].pins[UART_BRIDGE_BINDING_PIN_RX].gpio =
+        PLATFORM_PIN_TO_GPIO(target_pins->tdo);
+
+    s_usb_write_mutex = xSemaphoreCreateMutex();
+    if (s_usb_write_mutex == NULL) {
+        panic("target_serial: CDC write mutex");
+    }
 
 #if configUSE_CORE_AFFINITY
     const BaseType_t result = xTaskCreateAffinitySet(target_serial_thread, "target_uart", TARGET_SERIAL_TASK_STACK_SIZE,
@@ -573,15 +720,38 @@ void target_serial_init(void)
         TARGET_SERIAL_TASK_PRIORITY, &usb_uart_task);
 #endif
 
-    assert(result == pdPASS);
+    if (result != pdPASS) {
+        panic("target_serial: task create");
+    }
 
     /* Initialise the bridge here, after the task handle is known but before the
      * scheduler is resumed in \c main.  This guarantees \c s_serial_ctx is fully
      * set up before any task can call into \c uart_bridge_try_claim against it. */
     uart_bridge_init(&s_serial_ctx, &s_serial_cfg, usb_uart_task);
 
-    usb_cdc_register_listener(
-        USB_CDC_TARGET_SERIAL, usb_uart_task, USB_CDC_NOTIF_USB_RX_AVAILABLE | USB_CDC_NOTIF_LINE_CODING_UPDATE);
+    /* LINE_STATE has no handler of its own: the wake-up alone lets the polling section bind the UART and refresh the
+     * LED when a host opens the port without sending SET_LINE_CODING. */
+    usb_cdc_register_listener(USB_CDC_TARGET_SERIAL, usb_uart_task,
+        USB_CDC_NOTIF_USB_RX_AVAILABLE | USB_CDC_NOTIF_LINE_CODING_UPDATE | USB_CDC_NOTIF_LINE_STATE_UPDATE);
+}
+
+/**
+ * \brief TinyUSB callback: a CDC IN packet left the device; resumes a UART sink that a full FIFO refused.
+ *
+ * Runs in the USB task. Only the target-serial CDC and only a pending stall are forwarded, so a streaming
+ * port does not wake the serial task on every packet. The RX_AVAILABLE bit re-runs the DMA drain handler,
+ * a no-op when nothing is pending. The INT path retries by itself, and an extra process call there would
+ * mark a burst as in flight with none arriving, leaving the serial LED on.
+ *
+ * \param[in] interface CDC interface whose IN transfer completed.
+ */
+void tud_cdc_tx_complete_cb(uint8_t interface)
+{
+    if ((interface == USB_CDC_TARGET_SERIAL) && (s_usb_tx_stalled) && (s_serial_ctx.rx_use_dma) &&
+        (usb_uart_task != NULL)) {
+        s_usb_tx_stalled = false;
+        xTaskNotify(usb_uart_task, USB_CDC_NOTIF_SERIAL_RX_AVAILABLE, eSetBits);
+    }
 }
 
 /**

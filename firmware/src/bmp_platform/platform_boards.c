@@ -34,6 +34,7 @@
 #if defined(PICO_CYW43_SUPPORTED)
 #include "hardware/adc.h"
 #include "pico/cyw43_arch.h"
+#include "pico/async_context_freertos.h"
 #endif
 
 #include "platform.h"
@@ -45,16 +46,25 @@
  * Private Definitions
  **********************************************************************************************************************/
 
-#define PLATFORM_IDENT_MIOLINK      "MioLink" PLATFORM_IDENT_EXTRA_INFO      /**< USB ident fragment, MioLink. */
-#define PLATFORM_IDENT_MIOLINK_PICO "MioLink_Pico" PLATFORM_IDENT_EXTRA_INFO /**< USB ident fragment, MioLink_Pico. */
-#define PLATFORM_IDENT_PICO         "Pico" PLATFORM_IDENT_EXTRA_INFO         /**< USB ident fragment, Pico. */
-#define PLATFORM_IDENT_PICO_W       "Pico W" PLATFORM_IDENT_EXTRA_INFO       /**< USB ident fragment, Pico W. */
+#define PLATFORM_IDENT_MIOLINK      "MioLink" PLATFORM_IDENT_EXTRA_INFO       /**< USB ident fragment, MioLink. */
+#define PLATFORM_IDENT_MIOLINK_PICO "MioLink_Pico" PLATFORM_IDENT_EXTRA_INFO  /**< USB ident fragment, MioLink_Pico. */
+#define PLATFORM_IDENT_PICO         "Pico" PLATFORM_IDENT_EXTRA_INFO          /**< USB ident fragment, Pico. */
+#define PLATFORM_IDENT_PICO_W       "Pico W" PLATFORM_IDENT_EXTRA_INFO        /**< USB ident fragment, Pico W. */
+#define PLATFORM_IDENT_UNKNOWN      "unknown board" PLATFORM_IDENT_EXTRA_INFO /**< USB ident fragment, no pin map. */
 
 #if PLATFORM_IS_NON_MIOLINK_BOARD
 #define BOARD_IDENT_NON_MIOLINK PICO_BOARD PLATFORM_IDENT_EXTRA_INFO /**< Fallback ident for generic Pico SDK boards. */
 #endif
 
-#define BOARD_IDENT_FORMAT "Black Magic Probe (%s) %s" /**< Format used to assemble \c board_ident. */
+/**
+ * \brief Format used to assemble \c board_ident, the USB iProduct string.
+ *
+ * Carries the MioLink version only: the descriptor is capped at \c USB_STRING_DESCRIPTOR_MAX_CHARS
+ * and the full \c FIRMWARE_VERSION (with Black Magic and FreeRTOS versions) left one character
+ * of headroom, so a longer tag or a \c -dirty suffix would have been cut silently. The full
+ * string is still printed by \c monitor version through upstream \c BOARD_IDENT.
+ */
+#define BOARD_IDENT_FORMAT "Black Magic Probe (%s) " GIT_MIOLINK_VERSION
 
 #define PLATFORM_HWVERSION_UNKNOWN (-1) /**< Sentinel meaning hardware version has not yet been latched. */
 
@@ -89,10 +99,97 @@ static const platform_device_type_t device_type = PLATFORM_DEVICE_TYPE_PICO_W; /
 
 static const char *platform_ident_ptr = ""; /**< Short product name used by \c platform_ident(). */
 
+#if defined(PICO_CYW43_SUPPORTED)
+/**
+ * \brief async_context backing the CYW43 driver; created here so its task can be pinned to core 0.
+ */
+static async_context_freertos_t s_cyw43_async_context = {0};
+
+static bool s_cyw43_ready = false; /**< \c true after \c cyw43_arch_init succeeded; gates every LED access. */
+#endif
+
+/**********************************************************************************************************************
+ * Private Functions Prototypes
+ **********************************************************************************************************************/
+
+#if defined(PICO_CYW43_SUPPORTED)
+/**
+ * \brief Bring up the CYW43 driver with its worker task pinned to core 0.
+ *
+ * The driver enables its GPIO IRQ from inside that task (\c async_context_execute_sync), so the
+ * task's core is the core that services the CYW43 interrupt; pinning keeps it with the other I/O
+ * interrupts and off core 1, which runs the GDB task and its PIO timing.
+ *
+ * \return \c true when the driver initialised.
+ */
+static bool platform_cyw43_init(void);
+#endif
+
+/**********************************************************************************************************************
+ * Private Functions
+ **********************************************************************************************************************/
+
+#if defined(PICO_CYW43_SUPPORTED)
+static bool platform_cyw43_init(void)
+{
+    async_context_freertos_config_t config = async_context_freertos_default_config();
+    config.task_priority = CYW43_TASK_PRIORITY;
+    config.task_stack_size = CYW43_TASK_STACK_SIZE;
+#if configUSE_CORE_AFFINITY && (configNUMBER_OF_CORES > 1)
+    config.task_core_id = 0;
+#endif
+
+    if (async_context_freertos_init(&s_cyw43_async_context, &config) == false) {
+        return false;
+    }
+#if configUSE_CORE_AFFINITY && (configNUMBER_OF_CORES > 1)
+    /* The SDK records the calling core here, but the driver asserts that its IRQ setup runs on the task's core. */
+    s_cyw43_async_context.core.core_num = 0U;
+#endif
+    cyw43_arch_set_async_context(&s_cyw43_async_context.core);
+
+    s_cyw43_ready = (cyw43_arch_init() == PICO_OK);
+    return s_cyw43_ready;
+}
+#endif
+
+/**
+ * \brief Pin map used when the board cannot be identified: nothing is connected.
+ *
+ * Returned instead of \c NULL for strap combinations no pin map covers (see
+ * \ref platform_board_is_identified). Every consumer already guards on
+ * \ref PIN_NOT_CONNECTED, so an unidentified board drives no GPIO at all - in particular it
+ * cannot switch target power on through a pin borrowed from another revision's map.
+ */
+static const platform_target_pins_t unknown_target_pins = {
+    .tck = PIN_NOT_CONNECTED,
+    .tms = PIN_NOT_CONNECTED,
+    .tms_dir = PIN_NOT_CONNECTED,
+    .tdi = PIN_NOT_CONNECTED,
+    .tdo = PIN_NOT_CONNECTED,
+    .uart_tx = PIN_NOT_CONNECTED,
+    .uart_rx = PIN_NOT_CONNECTED,
+    .reset = PIN_NOT_CONNECTED,
+    .reset_state = false,
+    .swd_pio_set_pin_base = PIN_NOT_CONNECTED,
+    .swd_pio_set_pin_count = 0,
+    .swd_pio_sideset_pin_count = 0,
+    .swd_pio_sideset_pin_base = PIN_NOT_CONNECTED,
+};
+
+/**
+ * \brief LED map used when the board cannot be identified: no LED is driven.
+ */
+static const platform_led_pins_t unknown_led_pins = {
+    .act = PIN_NOT_CONNECTED,
+    .ser = PIN_NOT_CONNECTED,
+    .err = PIN_NOT_CONNECTED,
+};
+
 #if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK
 
 /**
- * \brief GPIO map for MioLink main board — hardware revision A target signals.
+ * \brief GPIO map for MioLink main board - hardware revision A target signals.
  */
 static const platform_target_pins_t miolink_rev_a_target_pins = {
     .tck = MIOLINK_REVA_TARGET_TCK_PIN,
@@ -129,7 +226,7 @@ static const platform_vtref_info_t miolink_rev_a_vtref_info = {
 };
 
 /**
- * \brief GPIO map for MioLink main board — hardware revision B target signals.
+ * \brief GPIO map for MioLink main board - hardware revision B target signals.
  */
 static const platform_target_pins_t miolink_rev_b_target_pins = {
     .tck = MIOLINK_REVB_TARGET_TCK_PIN,
@@ -317,11 +414,9 @@ void platform_update_hwtype(void)
             gpio_init(PICO_VSYS_PIN);
 
             if (adc_result < PICO_W_DETECT_ADC_THRESHOLD) {
-                const int cyw43_init_result = cyw43_arch_init();
-                assert(cyw43_init_result == PICO_OK);
-
-                /* Ignore the result in the release build */
-                (void)cyw43_init_result;
+                /* A failed driver init only costs the LED (s_cyw43_ready stays false); the probe
+                 * itself keeps working, so this is not fatal. */
+                (void)platform_cyw43_init();
                 device_type = PLATFORM_DEVICE_TYPE_PICO_W;
             } else {
                 device_type = PLATFORM_DEVICE_TYPE_PICO;
@@ -340,16 +435,22 @@ void platform_update_hwtype(void)
         }
     }
 #elif PLATFORM_PICO_W_BOARD
-    const int cyw43_init_result = cyw43_arch_init();
-    assert(cyw43_init_result == PICO_OK);
-
-    /* Ignore the result in the release build */
-    (void)cyw43_init_result;
+    (void)platform_cyw43_init();
 #endif
 }
 
+#if defined(PICO_CYW43_SUPPORTED)
+bool platform_cyw43_is_ready(void)
+{
+    return s_cyw43_ready;
+}
+#endif
+
 /**
  * \brief Latch and return the encoded hardware revision number from \c HWVERSION_PIN_0/1 straps.
+ *
+ * Upstream declares this \c BMD_CONST_FUNC although the first call probes GPIOs. That holds up because the probe is
+ * idempotent and its result cached, so the compiler merging or eliding later calls changes nothing.
  *
  * \return Hardware revision (\c PLATFORM_MIOLINK_REV_A, \c PLATFORM_MIOLINK_REV_B, or \c HWVERSION_PICO).
  */
@@ -366,13 +467,27 @@ int platform_hwversion(void)
 
         busy_wait_us_32(PLATFORM_STRAP_SETTLE_US);
 
-        hwversion = gpio_get(HWVERSION_PIN_1) ? (1 << 1) : 0;
-        hwversion |= gpio_get(HWVERSION_PIN_0) ? (1 << 0) : 0;
+        const bool strap1_high = gpio_get(HWVERSION_PIN_1);
+        const bool strap0_high = gpio_get(HWVERSION_PIN_0);
+
+        hwversion = (strap1_high ? (1 << 1) : 0) | (strap0_high ? (1 << 0) : 0);
+        hwversion++;
+
+        /* HWVERSION_PIN_1 is tied to GND on every MioLink board, so one that also follows the pull-down
+         * floats: a bare Pico with a load on HWVERSION_PIN_0. PIN_0 can't be tested this way (rev B
+         * straps it with 100k, which the pull-down drags into the undefined band); a future revision
+         * encoding 0b10 must strap PIN_1 high with 10k or less to stay distinguishable. */
+        if ((strap1_high) && (!strap0_high)) {
+            gpio_set_pulls(HWVERSION_PIN_1, false, true);
+            busy_wait_us_32(PLATFORM_STRAP_SETTLE_US);
+
+            if (gpio_get(HWVERSION_PIN_1) == false) {
+                hwversion = HWVERSION_PICO;
+            }
+        }
 
         gpio_disable_pulls(HWVERSION_PIN_0);
         gpio_disable_pulls(HWVERSION_PIN_1);
-
-        hwversion++;
     }
 
     return hwversion;
@@ -390,8 +505,6 @@ const platform_target_pins_t *platform_get_target_pins(void)
             p_pins = &miolink_rev_a_target_pins;
         } else if (hw_version == PLATFORM_MIOLINK_REV_B) {
             p_pins = &miolink_rev_b_target_pins;
-        } else {
-            assert(false);
         }
         break;
     }
@@ -416,11 +529,16 @@ const platform_target_pins_t *platform_get_target_pins(void)
 #endif
 
     default:
-        assert(false);
         break;
     }
 
-    assert(p_pins != NULL);
+    /* Never hand back NULL: in a Release build the assert that used to guard this was compiled
+     * out and platform_init went on to read the map from address 0, initialising GPIOs with
+     * whatever it found there. */
+    if (p_pins == NULL) {
+        p_pins = &unknown_target_pins;
+    }
+
     return p_pins;
 }
 
@@ -430,15 +548,12 @@ const platform_led_pins_t *platform_get_led_pins(void)
 
     switch (device_type) {
 #if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK
-    case PLATFORM_DEVICE_TYPE_MIOLINK:
-    {
+    case PLATFORM_DEVICE_TYPE_MIOLINK: {
         const int hw_version = platform_hwversion();
         if (hw_version == PLATFORM_MIOLINK_REV_A) {
             p_pins = &miolink_rev_a_led_pins;
         } else if (hw_version == PLATFORM_MIOLINK_REV_B) {
             p_pins = &miolink_rev_b_led_pins;
-        } else {
-            assert(false);
         }
         break;
     }
@@ -463,11 +578,19 @@ const platform_led_pins_t *platform_get_led_pins(void)
 #endif
 
     default:
-        assert(false);
         break;
     }
 
+    if (p_pins == NULL) {
+        p_pins = &unknown_led_pins;
+    }
+
     return p_pins;
+}
+
+bool platform_board_is_identified(void)
+{
+    return (platform_get_target_pins() != &unknown_target_pins);
 }
 
 const platform_vtref_info_t *platform_get_vtref_info(void)
@@ -476,15 +599,14 @@ const platform_vtref_info_t *platform_get_vtref_info(void)
 
     switch (device_type) {
 #if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK
-    case PLATFORM_DEVICE_TYPE_MIOLINK:
-    {
+    case PLATFORM_DEVICE_TYPE_MIOLINK: {
+        /* An unknown revision (unidentified board) has no VTref circuit; NULL is the documented
+         * "no monitor" answer and must stay reachable in Debug builds too. */
         const int hw_version = platform_hwversion();
         if (hw_version == PLATFORM_MIOLINK_REV_A) {
             p_vtref_info = &miolink_rev_a_vtref_info;
         } else if (hw_version == PLATFORM_MIOLINK_REV_B) {
             p_vtref_info = &miolink_rev_b_vtref_info;
-        } else {
-            assert(false);
         }
         break;
     }
@@ -496,18 +618,7 @@ const platform_vtref_info_t *platform_get_vtref_info(void)
         break;
 #endif
 
-#if PLATFORM_AUTO_DETECT || PLATFORM_PICO_BOARD
-    case PLATFORM_DEVICE_TYPE_PICO:
-        break;
-#endif
-
-#if PLATFORM_AUTO_DETECT || PLATFORM_PICO_W_BOARD
-    case PLATFORM_DEVICE_TYPE_PICO_W:
-        break;
-#endif
-
     default:
-        assert(false);
         break;
     }
 
@@ -516,51 +627,55 @@ const platform_vtref_info_t *platform_get_vtref_info(void)
 
 void platform_make_board_ident(void)
 {
+    /* An unidentified board (strap combination without a pin map) must say so on USB, where a
+     * user without LEDs or morse can still see it. */
+    if (platform_board_is_identified() == false) {
+        platform_ident_ptr = PLATFORM_IDENT_UNKNOWN;
+        snprintf(board_ident, sizeof(board_ident), BOARD_IDENT_FORMAT, platform_ident_ptr);
+        return;
+    }
+
     switch (platform_hwtype()) {
 #if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK
     case PLATFORM_DEVICE_TYPE_MIOLINK:
-        snprintf(board_ident, sizeof(board_ident), BOARD_IDENT_FORMAT, PLATFORM_IDENT_MIOLINK, FIRMWARE_VERSION);
         platform_ident_ptr = PLATFORM_IDENT_MIOLINK;
         break;
 #endif
 
 #if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK_PICO
     case PLATFORM_DEVICE_TYPE_MIOLINK_PICO:
-        snprintf(board_ident, sizeof(board_ident), BOARD_IDENT_FORMAT, PLATFORM_IDENT_MIOLINK_PICO, FIRMWARE_VERSION);
         platform_ident_ptr = PLATFORM_IDENT_MIOLINK_PICO;
         break;
 #endif
 
 #if PLATFORM_AUTO_DETECT
     case PLATFORM_DEVICE_TYPE_PICO:
-        snprintf(board_ident, sizeof(board_ident), BOARD_IDENT_FORMAT, PLATFORM_IDENT_PICO, FIRMWARE_VERSION);
         platform_ident_ptr = PLATFORM_IDENT_PICO;
         break;
 
     case PLATFORM_DEVICE_TYPE_PICO_W:
-        snprintf(board_ident, sizeof(board_ident), BOARD_IDENT_FORMAT, PLATFORM_IDENT_PICO_W, FIRMWARE_VERSION);
         platform_ident_ptr = PLATFORM_IDENT_PICO_W;
         break;
 #elif PLATFORM_PICO_BOARD
     case PLATFORM_DEVICE_TYPE_PICO:
-        snprintf(board_ident, sizeof(board_ident), BOARD_IDENT_FORMAT, BOARD_IDENT_NON_MIOLINK, FIRMWARE_VERSION);
         platform_ident_ptr = BOARD_IDENT_NON_MIOLINK;
         break;
 #elif PLATFORM_PICO_W_BOARD
     case PLATFORM_DEVICE_TYPE_PICO_W:
-        snprintf(board_ident, sizeof(board_ident), BOARD_IDENT_FORMAT, BOARD_IDENT_NON_MIOLINK, FIRMWARE_VERSION);
         platform_ident_ptr = BOARD_IDENT_NON_MIOLINK;
         break;
 #endif
 
     default:
-        assert(false);
+        platform_ident_ptr = PLATFORM_IDENT_UNKNOWN;
         break;
     }
+
+    snprintf(board_ident, sizeof(board_ident), BOARD_IDENT_FORMAT, platform_ident_ptr);
 }
 
 /**
- * \brief Short product-name string ("MioLink", "Pico", …) without firmware version suffix.
+ * \brief Short product-name string ("MioLink", "Pico", ...) without firmware version suffix.
  *
  * \return Internal pointer; valid for the lifetime of the program.
  */

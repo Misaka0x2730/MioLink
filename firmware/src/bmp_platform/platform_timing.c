@@ -30,6 +30,8 @@
 
 #include "hardware/pio.h"
 #include "hardware/clocks.h"
+#include "hardware/watchdog.h"
+#include "pico/time.h"
 
 #include "platform.h"
 #include "platform_timing.h"
@@ -45,8 +47,22 @@
  * Private Definitions
  **********************************************************************************************************************/
 
-#define TPWR_CHECK_PERIOD_TICKS (3) /**< TPWR / VTref health check period, in system ticks. */
+/**
+ * \brief TPWR / VTref health check period, in application-timer callbacks.
+ *
+ * One callback is \c SYSTICKMS rounded up to whole FreeRTOS ticks, so the real period is
+ * \c 3 * SYSTICKMS only at tick rates where \c SYSTICKMS is a whole number of ticks.
+ */
+#define TPWR_CHECK_PERIOD_TICKS (3)
 #define TPWR_FAULT_STREAK_LIMIT (5) /**< Consecutive VTref fault observations required to trip TPWR shutdown. */
+
+/**
+ * \brief Hardware watchdog timeout, in milliseconds.
+ *
+ * Fed by the application timer, which runs in the highest-priority task on core 0, so expiry means core 0 stopped
+ * scheduling. Core 1 cannot be covered this way: the GDB task may legitimately stay busy or blocked for a long time.
+ */
+#define PLATFORM_WATCHDOG_TIMEOUT_MS (2000U)
 
 /**********************************************************************************************************************
  * Public Data
@@ -58,9 +74,19 @@ bool running_status = false; /**< Whether a target is currently being driven by 
  * Private Data
  **********************************************************************************************************************/
 
-static volatile uint32_t time_ms = 0; /**< Free-running millisecond counter, advanced by the system tick timer. */
-
 static size_t morse_tick = 0; /**< Tick counter to time morse status updates. */
+
+/**
+ * \brief USB status morse message; compared by address so only this message is replaced by USB state changes.
+ */
+static const char s_morse_no_usb_host[] = "NO USB HOST.";
+
+#if defined(PLATFORM_HAS_POWER_SWITCH)
+/**
+ * \brief Sticky TPWR fault pattern; cleared by \ref platform_tpwr_error_clear when power is re-enabled.
+ */
+static const char s_morse_tpwr_error[] = "TPWR ERROR";
+#endif
 
 #if defined(PLATFORM_HAS_POWER_SWITCH)
 /**
@@ -84,7 +110,7 @@ static uint8_t tpwr_consecutive_faults = 0;
 static void usb_config_morse_msg_update(void);
 
 /**
- * \brief FreeRTOS software-timer callback: advances \c time_ms and drives morse / VTref monitor.
+ * \brief FreeRTOS software-timer callback: drives the morse status pattern and the VTref monitor.
  *
  * \param[in] xTimer Timer handle that fired (unused).
  */
@@ -103,14 +129,22 @@ static uint32_t platform_get_interface_periph_clk(void);
 
 static void usb_config_morse_msg_update(void)
 {
-    if (usb_config_is_updated()) {
-        if (usb_get_config() != USB_CONFIG_STATE_CONFIGURED) {
-            morse("NO USB HOST.", true);
-        } else {
-            morse(NULL, false);
-        }
+    if (usb_config_is_updated() == false) {
+        return;
+    }
 
-        usb_config_clear_updated();
+    /* Clear before sampling the state: an event landing after this point re-arms the latch and is handled on the
+     * next callback, instead of being swallowed by a clear that follows the sample. */
+    usb_config_clear_updated();
+
+    /* Error patterns (TPWR ERROR, UNKNOWN HARDWARE, TARGET LOST.) are sticky: a USB
+     * re-enumeration only sets or clears the USB status message itself. */
+    if (usb_get_config() != USB_CONFIG_STATE_CONFIGURED) {
+        if ((morse_msg == NULL) || (morse_msg == s_morse_no_usb_host)) {
+            morse(s_morse_no_usb_host, true);
+        }
+    } else if (morse_msg == s_morse_no_usb_host) {
+        morse(NULL, false);
     }
 }
 
@@ -118,7 +152,8 @@ static void timing_application_timer_cb(TimerHandle_t xTimer)
 {
     (void)xTimer;
 
-    time_ms += SYSTICKMS;
+    watchdog_update();
+
     if (morse_tick >= MORSECNT) {
         if (running_status) {
             platform_toggle_idle_state();
@@ -133,7 +168,7 @@ static void timing_application_timer_cb(TimerHandle_t xTimer)
 #if defined(PLATFORM_HAS_POWER_SWITCH)
     /* First check if target power is presently enabled */
     if (platform_target_get_power()) {
-        /* If we're on the 3rd tick (30 ms), check the power fault pin */
+        /* Every TPWR_CHECK_PERIOD_TICKS callbacks, check the power fault pin */
         if (++tpwr_check_period_ticks == TPWR_CHECK_PERIOD_TICKS) {
             tpwr_check_period_ticks = 0;
 
@@ -149,7 +184,7 @@ static void timing_application_timer_cb(TimerHandle_t xTimer)
                 tpwr_consecutive_faults = 0;
 
                 platform_target_set_power(false);
-                morse("TPWR ERROR", true);
+                morse(s_morse_tpwr_error, true);
             }
         }
     } else {
@@ -167,12 +202,26 @@ static uint32_t platform_get_interface_periph_clk(void)
  * Public Functions
  **********************************************************************************************************************/
 
+#if defined(PLATFORM_HAS_POWER_SWITCH)
+void platform_tpwr_error_clear(void)
+{
+    if (morse_msg == s_morse_tpwr_error) {
+        morse(NULL, false);
+    }
+}
+#endif
+
 void platform_timing_init(void)
 {
     TimerHandle_t application_timer =
-        xTimerCreate("app_timer", pdMS_TO_TICKS(SYSTICKMS), true, NULL, timing_application_timer_cb);
-    assert(application_timer != NULL);
-    xTimerStart(application_timer, 0);
+        xTimerCreate("app_timer", PLATFORM_MS_TO_TICKS(SYSTICKMS), true, NULL, timing_application_timer_cb);
+    if ((application_timer == NULL) || (xTimerStart(application_timer, 0) != pdPASS)) {
+        /* Without this timer there is no morse output and no TPWR fault supervision. */
+        panic("platform_timing: application timer");
+    }
+
+    /* Armed only now that its feeder exists. pause_on_debug keeps it quiet while the RP2040 sits under a debugger. */
+    watchdog_enable(PLATFORM_WATCHDOG_TIMEOUT_MS, true);
 }
 
 /**
@@ -182,40 +231,47 @@ void platform_timing_init(void)
  */
 void platform_delay(uint32_t ms)
 {
-    vTaskDelay(pdMS_TO_TICKS(ms));
+    vTaskDelay(PLATFORM_MS_TO_TICKS(ms));
 }
 
 /**
  * \brief Current free-running millisecond counter value.
  *
- * \return Milliseconds since boot.
+ * Derived from the RP2040 timer rather than from a tick-driven counter: the software timer that
+ * used to advance it fires on a tick boundary, so at tick rates where SYSTICKMS is not a whole
+ * number of ticks the counter gained up to 50%. This reading is 1 ms granular, which the Black
+ * Magic \c platform_timeout_* helpers and the RTT retry loop rely on (the TAP watchdog uses
+ * \c time_us_32 directly).
+ *
+ * \return Milliseconds since boot, wrapping every 2^32 ms; compare with modular arithmetic.
  */
 uint32_t platform_time_ms(void)
 {
-    return time_ms;
+    return (uint32_t)(time_us_64() / 1000U);
 }
 
 /**
  * \brief Program the SWD and JTAG PIO state machines to the closest divider for \a freq.
  *
+ * Only the machines the TAP actually uses are touched; SWD and JTAG share one block, so this
+ * is two or three divider writes, not one per machine per transport.
+ *
  * \param[in] freq Requested interface frequency in Hz.
  */
 void platform_max_frequency_set(uint32_t freq)
 {
-    for (uint32_t i = 0; i < NUM_PIO_STATE_MACHINES; i++) {
-        tap_pio_set_sm_freq(TAP_PIO_SWD, i, freq, platform_get_interface_periph_clk());
-    }
+    const uint32_t periph_clk = platform_get_interface_periph_clk();
 
-    for (uint32_t i = 0; i < NUM_PIO_STATE_MACHINES; i++) {
-        tap_pio_set_sm_freq(TAP_PIO_JTAG, i, freq, platform_get_interface_periph_clk());
-    }
+    tap_pio_set_sm_freq(TAP_PIO_SWD, TAP_PIO_SM_SWD, freq, periph_clk);
+    tap_pio_set_sm_freq(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, freq, periph_clk);
+    tap_pio_set_sm_freq(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, freq, periph_clk);
 }
 
 /**
  * \brief Effective interface frequency derived from the current PIO state-machine divider.
  *
  * Reads the divider register live so the reported value matches the rate actually generated
- * by the hardware after divider quantisation — not the value most recently requested via
+ * by the hardware after divider quantisation - not the value most recently requested via
  * \ref platform_max_frequency_set. SWD and JTAG share \c pio0 with identical dividers, so
  * \ref TAP_PIO_SM_SWD on \ref TAP_PIO_SWD is used as the canonical source.
  *

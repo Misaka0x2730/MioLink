@@ -60,7 +60,7 @@
  *
  * \param[in] macro Macro whose expanded value is converted to a string literal.
  */
-#define MACRO_VALUE_STR(macro)      MACRO_VALUE_STR_WRAP(macro)
+#define MACRO_VALUE_STR(macro) MACRO_VALUE_STR_WRAP(macro)
 
 #if ENABLE_DEBUG == 1
 #define PLATFORM_HAS_DEBUG
@@ -132,6 +132,15 @@ typedef struct {
     uint8_t ser; /**< Serial-activity LED GPIO; \ref PIN_NOT_CONNECTED when absent. */
     uint8_t err; /**< Error / fault LED GPIO; \ref PIN_NOT_CONNECTED when absent. */
 } platform_led_pins_t;
+
+/**
+ * \brief Writers of the serial-activity LED; each keeps its own state so neither can switch the other's off.
+ */
+typedef enum {
+    PLATFORM_SERIAL_SOURCE_TARGET_UART = 0, /**< Target-serial CDC bridge (\c target_serial.c). */
+    PLATFORM_SERIAL_SOURCE_SWO,             /**< SWO capture (\c traceswoasync.c). */
+    PLATFORM_SERIAL_SOURCE_COUNT,           /**< Number of writers. */
+} platform_serial_source_t;
 
 /**
  * \brief Target power (VTref) enable, fault input, and ADC-capable GPIO for monitoring.
@@ -207,10 +216,34 @@ const platform_vtref_info_t *platform_get_vtref_info(void);
  */
 void platform_make_board_ident(void);
 
+#if defined(PICO_CYW43_SUPPORTED)
+/**
+ * \brief Whether the CYW43 driver initialised, i.e. whether the Pico W LED can be driven.
+ *
+ * \return \c true after a successful \c cyw43_arch_init.
+ */
+bool platform_cyw43_is_ready(void);
+#endif
+
 /**
  * \brief Start ADC+DMA average monitor for target rail voltage (when \c platform_get_vtref_info() is non-NULL).
  */
 void platform_vtref_init(void);
+
+/**
+ * \brief Install the VTref DMA handler and enable \c DMA_IRQ_1 on the calling core.
+ *
+ * Call once from \c main on core 0 before the scheduler starts: the NVIC enable is per-core, and
+ * \ref platform_vtref_init runs in the GDB task, which would put the line on core 1.
+ */
+void platform_vtref_irq_init(void);
+
+#if defined(PLATFORM_HAS_POWER_SWITCH)
+/**
+ * \brief Clear the sticky "TPWR ERROR" morse pattern, if it is the active one.
+ */
+void platform_tpwr_error_clear(void);
+#endif
 
 /**
  * \brief Drive idle (not actively talking to GDB) LED indication.
@@ -232,10 +265,14 @@ void platform_toggle_idle_state(void);
 void platform_set_error_state(bool state);
 
 /**
- * \brief Drive "serial activity" LED.
+ * \brief Report one writer's serial activity; the LED is on while any writer is active.
  *
- * \param[in] state \c true to set the serial state, \c false to clear it
+ * ISR-safe: each writer owns one byte, and the LED is recomputed from all of them after the store, so a
+ * racing writer can at most leave the LED one update behind.
+ *
+ * \param[in] source Writer reporting its state.
+ * \param[in] state  \c true while that writer moves data, \c false when it is idle.
  */
-void platform_set_serial_state(bool state);
+void platform_set_serial_activity(platform_serial_source_t source, bool state);
 
 #endif /* MIOLINK_PLATFORM_H */
