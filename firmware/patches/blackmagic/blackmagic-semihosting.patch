@@ -1,0 +1,230 @@
+--- a/src/target/semihosting.c
++++ b/src/target/semihosting.c
+@@ -44,6 +44,7 @@
+ #include "target.h"
+ #include "target_internal.h"
+ #include "gdb_main.h"
++#include "gdb_if_ex.h"
+ #include "gdb_packet.h"
+ #include "hex_utils.h"
+ #include "semihosting.h"
+@@ -180,8 +181,17 @@
+ 		/* Get back the next packet to process and have the main loop handle it */
+ 		const gdb_packet_s *const packet = gdb_packet_receive();
+ 		/* If this was an escape packet (or gdb_if reports link closed), fail the call */
+-		if (packet->size == 1U && packet->data[0] == '\x04')
+-			return -1;
++		if (((packet->size == 1U) && (packet->data[0] == '\x04')) ||
++            (gdb_if_has_pending_disconnect(NULL)) || (!gdb_serial_get_dtr())) {
++            tc->interrupted = true;
++            return -1;
++        }
++        /* Only the file I/O reply and memory transfers belong to this nested exchange.
++         * Leave the active target and its call context intact until the outer poll returns. */
++        if ((packet->size == 0U) || (packet->data[0] == '\0') || (!strchr("FmMX", packet->data[0]))) {
++            gdb_put_packet_error(1U);
++            continue;
++        }
+ 		/*
+ 		 * If this was an F-packet, we are done waiting.
+ 		 * Check before gdb_main_loop as it may clobber the packet buffer.
+@@ -356,12 +366,14 @@
+ 	};
+ 	const uint32_t open_mode = open_mode_flags[request->params[1] >> 1U];
+ 
+-	if (file_name_length <= 4U) {
+-		char file_name[4U];
+-		target_mem32_read(target, file_name, file_name_taddr, file_name_length + 1U);
++	if (file_name_length == sizeof(":tt") - 1U) {
++		char file_name[sizeof(":tt")] = {0};
++		if (target_mem32_read(target, file_name, file_name_taddr, sizeof(file_name))) {
++			return -1;
++		}
+ 
+ 		/* Handle requests for console I/O */
+-		if (!strncmp(file_name, ":tt", 4U)) {
++		if (!memcmp(file_name, ":tt", sizeof(file_name))) {
+ 			int32_t result = -1;
+ 			if (open_mode == OPEN_MODE_RDONLY)
+ 				result = STDIN_FILENO;
+@@ -371,12 +383,14 @@
+ 				result = STDERR_FILENO;
+ 			return result + 1;
+ 		}
+-	} else if (file_name_length <= 22U) {
+-		char file_name[22U];
+-		target_mem32_read(target, file_name, file_name_taddr, file_name_length + 1U);
++	} else if (file_name_length == sizeof(":semihosting-features") - 1U) {
++		char file_name[sizeof(":semihosting-features")] = {0};
++		if (target_mem32_read(target, file_name, file_name_taddr, sizeof(file_name))) {
++			return -1;
++		}
+ 
+ 		/* Handle a request for the features "file" */
+-		if (!strncmp(file_name, ":semihosting-features", 22U)) {
++		if (!memcmp(file_name, ":semihosting-features", sizeof(file_name))) {
+ 			/* Only let the firmware "open" the file if they ask for it in read-only mode */
+ 			if (open_mode == OPEN_MODE_RDONLY) {
+ 				semihosting_features_offset = 0U;
+@@ -454,7 +468,10 @@
+ 		/* Clamp the requested amount to the amount we actually have left */
+ 		const uint32_t amount = MIN(buf_len, SEMIHOSTING_FEATURES_LENGTH - semihosting_features_offset);
+ 		/* Copy the chunk requested to the target, updating our internal offset */
+-		target_mem32_write(target, buf_taddr, semihosting_features + semihosting_features_offset, amount);
++        if ((amount != 0U) &&
++            (target_mem32_write(target, buf_taddr, semihosting_features + semihosting_features_offset, amount))) {
++            return -1;
++        }
+ 		semihosting_features_offset += amount;
+ 		/* Return how much was left from what we transferred */
+ 		return (int32_t)(buf_len - amount);
+@@ -627,7 +644,10 @@
+ 	 * The field we're interested in (fst_size) starts at uint32_t 7
+ 	 * (the upper half of the file size), and includes uint32_t 8.
+ 	 */
+-	uint32_t file_stat[16];
++    if (!target->ram) {
++        return -1;
++    }
++    uint32_t file_stat[16] = {0};
+ 	/* Tell the target layer to use this buffer for the IO */
+ 	target->target_options |= TOPT_IN_SEMIHOSTING_SYSCALL;
+ 	target->tc->semihosting_buffer_ptr = file_stat;
+@@ -635,7 +655,9 @@
+ 	/* Call GDB and ask for the file descriptor's stat info */
+ 	gdb_putpacket_str_f("Ffstat,%X,%08" PRIX32, (unsigned)fd, target->ram->start);
+ 	const int32_t stat_result = semihosting_get_gdb_response(target->tc);
+-	target->target_options &= ~TOPT_IN_SEMIHOSTING_SYSCALL;
++    target->target_options &= ~TOPT_IN_SEMIHOSTING_SYSCALL;
++    target->tc->semihosting_buffer_ptr = NULL;
++    target->tc->semihosting_buffer_len = 0U;
+ 	/* Extract the lower half of the file size from the buffer */
+ 	const uint32_t result = read_be4((uint8_t *)file_stat, sizeof(uint32_t) * 8U);
+ 	/* Check if the GDB remote fstat() failed or if the size was more than 2GiB */
+@@ -648,7 +670,10 @@
+ semihosting_time_s semihosting_get_time(target_s *const target)
+ {
+ 	/* Provide space for reciving a fio_timeval structure from GDB */
+-	uint8_t time_value[12U];
++    if (!target->ram) {
++        return (semihosting_time_s){UINT64_MAX, UINT32_MAX};
++    }
++    uint8_t time_value[12U] = {0};
+ 	/* Tell the target layer to use this buffer for the IO */
+ 	target->target_options |= TOPT_IN_SEMIHOSTING_SYSCALL;
+ 	target->tc->semihosting_buffer_ptr = time_value;
+@@ -656,7 +681,9 @@
+ 	/* Call GDB and ask for the current time using gettimeofday() */
+ 	gdb_putpacket_str_f("Fgettimeofday,%08" PRIX32 ",%08" PRIX32, target->ram->start, (target_addr_t)NULL);
+ 	const int32_t result = semihosting_get_gdb_response(target->tc);
+-	target->target_options &= ~TOPT_IN_SEMIHOSTING_SYSCALL;
++    target->target_options &= ~TOPT_IN_SEMIHOSTING_SYSCALL;
++    target->tc->semihosting_buffer_ptr = NULL;
++    target->tc->semihosting_buffer_len = 0U;
+ 	/* Check if the GDB remote gettimeofday() failed */
+ 	if (result)
+ 		return (semihosting_time_s){UINT64_MAX, UINT32_MAX};
+@@ -737,7 +764,10 @@
+ int32_t semihosting_readc(target_s *const target)
+ {
+ 	/* Define space for a character */
+-	uint8_t ch = '?';
++    if (!target->ram) {
++        return -1;
++    }
++    uint8_t ch = '?';
+ 
+ 	/* Tell the target layer to write to this character as a buffer for the IO */
+ 	target->target_options |= TOPT_IN_SEMIHOSTING_SYSCALL;
+@@ -745,7 +775,9 @@
+ 	target->tc->semihosting_buffer_len = 1U;
+ 	/* Call GDB and ask for a character using read(STDIN_FILENO) */
+ 	const int32_t result = semihosting_remote_read(target, STDIN_FILENO, target->ram->start, 1U);
+-	target->target_options &= ~TOPT_IN_SEMIHOSTING_SYSCALL;
++    target->target_options &= ~TOPT_IN_SEMIHOSTING_SYSCALL;
++    target->tc->semihosting_buffer_ptr = NULL;
++    target->tc->semihosting_buffer_len = 0U;
+ 	/* Check if the GDB remote read() */
+ 	if (result != 1)
+ 		return -1;
+@@ -775,7 +807,7 @@
+ 		/* Try to write the data to the target along with the actual length value */
+ 		target_mem32_write(target, buffer_taddr, target->cmdline, command_line_length))
+ 		return -1;
+-	return target_mem32_write32(target, request->r1 + 4U, command_line_length) ? -1 : 0;
++	return target_mem32_write32(target, request->r1 + 4U, command_line_length - 1U) ? -1 : 0;
+ }
+ 
+ int32_t semihosting_is_error(const semihosting_errno_e code)
+@@ -793,13 +825,11 @@
+ 
+ int32_t semihosting_heap_info(target_s *const target, const semihosting_s *const request)
+ {
+-	/* Extract where the write should occur to */
+-	const target_addr_t block_taddr = request->r1;
+-	/*
+-	 * Write the heapinfo block to the target
+-	 * See https://github.com/ARM-software/abi-aa/blob/main/semihosting/semihosting.rst#69sys_heapinfo-0x16
+-	 * for more information on the layout of is block and the significance of how this is structured
+-	 */
++    /* Arm SYS_HEAPINFO passes the address of a pointer to the four-word output block. */
++    const target_addr_t block_taddr = request->params[0];
++    if ((block_taddr == TARGET_NULL) || ((sizeof(target->heapinfo) - 1U) > (UINT32_MAX - block_taddr))) {
++        return -1;
++    }
+ 	return target_mem32_write(target, block_taddr, target->heapinfo, sizeof(target->heapinfo)) ? -1 : 0;
+ }
+ 
+@@ -811,7 +841,7 @@
+ 	char file_name[SEMIHOSTING_TEMPNAME_LENGTH];
+ 	memcpy(file_name, semihosting_tempname_template, SEMIHOSTING_TEMPNAME_LENGTH);
+ 	file_name[4] += target_id >> 4U;
+-	file_name[5] += target_id & 0xffU;
++	file_name[5] += target_id & 0x0fU;
+ 	/* Now extract and check that we have enough space to write the result back to */
+ 	const target_addr_t buffer_taddr = request->params[0];
+ 	const size_t buffer_length = request->params[2];
+@@ -910,8 +940,41 @@
+ 
+ 	/* Set up the request block appropriately */
+ 	semihosting_s request = {r1, {0U}};
+-	if (syscall != SEMIHOSTING_SYS_EXIT)
+-		target_mem32_read(target, request.params, r1, sizeof(request.params));
++    /* Read only the fields specified by the ABI. Direct pointers and parameterless calls have no block. */
++    size_t fields = 0U;
++    switch (syscall) {
++    case SEMIHOSTING_SYS_CLOSE:
++    case SEMIHOSTING_SYS_FLEN:
++    case SEMIHOSTING_SYS_HEAPINFO:
++    case SEMIHOSTING_SYS_ISERROR:
++    case SEMIHOSTING_SYS_ISTTY:
++        fields = 1U;
++        break;
++    case SEMIHOSTING_SYS_REMOVE:
++    case SEMIHOSTING_SYS_SYSTEM:
++    case SEMIHOSTING_SYS_GET_CMDLINE:
++    case SEMIHOSTING_SYS_EXIT_EXTENDED:
++    case SEMIHOSTING_SYS_SEEK:
++        fields = 2U;
++        break;
++    case SEMIHOSTING_SYS_OPEN:
++    case SEMIHOSTING_SYS_READ:
++    case SEMIHOSTING_SYS_WRITE:
++    case SEMIHOSTING_SYS_TMPNAM:
++        fields = 3U;
++        break;
++    case SEMIHOSTING_SYS_RENAME:
++        fields = 4U;
++        break;
++    default:
++        break;
++    }
++    const size_t size = fields * sizeof(request.params[0]);
++    if ((size != 0U) && (((size - 1U) > (UINT32_MAX - r1)) ||
++            (target_mem32_read(target, request.params, r1, size)))) {
++        target->tc->gdb_errno = TARGET_EFAULT;
++        return -1;
++    }
+ 
+ #if ENABLE_DEBUG == 1
+ 	const char *syscall_descr = NULL;

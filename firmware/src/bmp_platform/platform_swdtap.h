@@ -52,11 +52,11 @@ void swdptap_seq_out_buffer(const uint32_t *tms_states, const size_t clock_cycle
 uint8_t swdtap_adiv5_write_no_check(const uint8_t request, const uint32_t data);
 
 /**
- * \brief ADIv5 read without ACK/payload verification (fast path).
+ * \brief ADIv5 read without ACK-retry handling (fast path); verifies odd parity on \c SWDP_ACK_OK.
  *
  * \param[in]  request Packed ADIv5 request byte.
- * \param[out] data    Receives 32-bit payload on success.
- * \return Raw status/ACK nibble from the probe side.
+ * \param[out] data    Receives 32-bit payload on success, or \c 0 on failure/parity mismatch.
+ * \return Raw status/ACK nibble, or \c SWDP_ACK_NO_RESPONSE on timeout or parity mismatch.
  */
 uint8_t swdtap_adiv5_read_no_check(const uint8_t request, uint32_t *data);
 
@@ -74,7 +74,7 @@ uint8_t swdtap_adiv5_write_check(const uint8_t request, const uint32_t data);
  *
  * \param[in]  request Packed ADIv5 request byte.
  * \param[out] data    Receives 32-bit payload on success.
- * \param[out] parity  Receives observed parity bit as reported by the check path.
+ * \param[out] parity  Receives \c true when the received parity bit matches \a *data, or \c false on mismatch.
  * \return ACK/status; fails if response does not match expected parity/ACK.
  */
 uint8_t swdtap_adiv5_read_check(const uint8_t request, uint32_t *data, bool *parity);

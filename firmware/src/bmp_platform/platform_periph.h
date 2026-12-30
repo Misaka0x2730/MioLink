@@ -32,6 +32,7 @@
  * Maps \ref PIN_NOT_CONNECTED to \c -1 (\c UART_BRIDGE_PIN_UNUSED) so the bridge never sees 0xFF.
  *
  * \param[in] pin Pin number from a platform pin map.
+ * \return Signed GPIO number, or \c -1 when \a pin is \ref PIN_NOT_CONNECTED.
  */
 #define PLATFORM_PIN_TO_GPIO(pin) (((pin) == PIN_NOT_CONNECTED) ? (-1) : ((int)(pin)))
 

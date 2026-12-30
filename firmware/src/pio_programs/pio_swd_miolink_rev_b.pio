@@ -41,14 +41,14 @@ out pc, 32                                  ; wait for the next command
 .origin 1
 .side_set 2 opt
 
-    set pindirs, 1 side 3 [2]               ; set TMS_DIR to 1 (level shifter - output), TMS direction to output
-                                            ; and a rising edge on TCK, 3 = 0b11, so TMS_DIR is 1 and TCK is 1
+nop side 3 [1]                              ; set TMS_DIR to 1 (output) and rising edge on TCK while TMS is input
+set pindirs, 1 side 3                       ; set TMS direction to output (3 = 0b11: TMS_DIR=1, TCK=1)
 
 
 ; TMS sequence out
 .program miolink_rev_b_swd_seq_out
 .pio_version 0
-.origin 2
+.origin 3
 .side_set 2 opt
                                             ; TMS direction should be output
 out x, 32                                   ; load the number of cycles from TX FIFO
@@ -58,25 +58,25 @@ swd_seq_out_loop:
     jmp x-- swd_seq_out_loop side 3 [3]     ; decrement the cycle counter and a rising edge on TCK,
                                             ; 3 = 0b11, so TMS_DIR is 1 and TCK is 1
 
-pull block side 2 [2]                       ; reload OSR (no-op when full because autopull is enabled) and
-                                            ; a falling edge on TCK, 2 = 0b10, so TMS_DIR is 1, TCK is 0
+pull block side 2 [2]                       ; flush remaining OSR bits (requires non-multiple-of-32 cycles when
+                                            ; chained before another command) and drive TCK falling edge (2 = 0b10)
 out pc, 32                                  ; wait for the next command
 
 
 ; TMS turnaround from output to input state
 .program miolink_rev_b_swd_seq_in_turnaround
 .pio_version 0
-.origin 7
+.origin 8
 .side_set 2 opt
 
-set pindirs, 0 side 1 [2]                   ; set TMS_DIR to 0 (level shifter - input), TMS direction to input
-                                            ; and a rising edge on TCK, 1 = 0b01, so TMS_DIR is 0 and TCK is 1
+set pindirs, 0 side 2                       ; set TMS direction to input first while TMS_DIR=1 and TCK=0 (2 = 0b10)
+nop side 1 [2]                              ; set TMS_DIR=0 (input) and rising edge on TCK (1 = 0b01)
 
 
 ; TMS sequence input
 .program miolink_rev_b_swd_seq_in
 .pio_version 0
-.origin 8
+.origin 10
 .side_set 2 opt
                                             ; TMS direction should be input
     out x, 32                               ; load the number of cycles from TX FIFO
@@ -96,7 +96,7 @@ set pindirs, 0 side 1 [2]                   ; set TMS_DIR to 0 (level shifter - 
 ; Check ADIv5 acknowledge
 .program miolink_rev_b_swd_adiv5_check_ack
 .pio_version 0
-.origin 14
+.origin 16
 .side_set 2 opt
 
 out y, 32                                   ; load ack value in Y register
@@ -116,10 +116,10 @@ clear_tx_fifo:
 ; Turnaround from input to output state
 .program miolink_rev_b_swd_turnaround_float_to_drive
 .pio_version 0
-.origin 21
+.origin 23
 .side_set 2 opt
 
-set pindirs, 1 side 3 [3]                   ; set TMS_DIR to 1 (level shifter - output), TMS direction to output
-                                            ; and a rising edge on TCK, 3 = 0b11, so TMS_DIR is 1 and TCK is 1
+nop side 3 [2]                              ; set TMS_DIR=1 (output) and rising edge on TCK while TMS is input
+set pindirs, 1 side 3                       ; set TMS direction to output (3 = 0b11: TMS_DIR=1, TCK=1)
 out pc, 32 side 2 [3]                       ; a falling edge on TCK, 2 = 0b10, so TMS_DIR is 1, TCK is 0
                                             ; wrap to the program start

@@ -33,9 +33,11 @@ if(CONFIG_NUMBER_OF_CORES STREQUAL "")
     set(CONFIG_NUMBER_OF_CORES "${CONFIG_NUMBER_OF_CORES_DEFAULT}")
 endif()
 
-# Validate CONFIG_NUMBER_OF_CORES
-if(NOT CONFIG_NUMBER_OF_CORES EQUAL 1 AND NOT CONFIG_NUMBER_OF_CORES EQUAL 2)
-    message(FATAL_ERROR "CONFIG_NUMBER_OF_CORES must be 1 or 2, got: ${CONFIG_NUMBER_OF_CORES}")
+# These options become C integer literals. Reject leading zeros so the compiler cannot
+# interpret decimal cache values as octal or silently change a validated size or tick rate.
+if(NOT CONFIG_NUMBER_OF_CORES MATCHES "^[1-9][0-9]*$"
+    OR (NOT CONFIG_NUMBER_OF_CORES EQUAL 1 AND NOT CONFIG_NUMBER_OF_CORES EQUAL 2))
+    message(FATAL_ERROR "CONFIG_NUMBER_OF_CORES must be 1 or 2 without leading zeros, got: ${CONFIG_NUMBER_OF_CORES}")
 endif()
 
 
@@ -44,10 +46,14 @@ set(CONFIG_FREERTOS_TICK_RATE_HZ "1000" CACHE STRING
     Default: 1000 (1ms tick)"
 )
 
-# Validate CONFIG_FREERTOS_TICK_RATE_HZ
-if(CONFIG_FREERTOS_TICK_RATE_HZ LESS 100 OR CONFIG_FREERTOS_TICK_RATE_HZ GREATER 10000)
+# Validate CONFIG_FREERTOS_TICK_RATE_HZ. Values above 1000 Hz make FreeRTOS portTICK_PERIOD_MS
+# (1000 / configTICK_RATE_HZ) truncate to 0, breaking SEGGER SystemView time scaling and any
+# code relying on portTICK_PERIOD_MS.
+if(NOT CONFIG_FREERTOS_TICK_RATE_HZ MATCHES "^[1-9][0-9]*$"
+    OR CONFIG_FREERTOS_TICK_RATE_HZ LESS 100
+    OR CONFIG_FREERTOS_TICK_RATE_HZ GREATER 1000)
     message(FATAL_ERROR
-        "CONFIG_FREERTOS_TICK_RATE_HZ must be between 100 and 10000, got: ${CONFIG_FREERTOS_TICK_RATE_HZ}")
+        "CONFIG_FREERTOS_TICK_RATE_HZ must be 100..1000 without leading zeros, got: ${CONFIG_FREERTOS_TICK_RATE_HZ}")
 endif()
 
 
@@ -55,7 +61,7 @@ endif()
 # Debug & Tracing Options
 # ============================================================================
 
-option(CONFIG_ENABLE_SEGGER_RTT "Enable Segger RTT trace output in debug builds" ON)
+option(CONFIG_ENABLE_SEGGER_RTT "Enable Segger RTT trace output in single-core debug builds" ON)
 option(CONFIG_ENABLE_SEGGER_SYSVIEW "Enable Segger SystemView trace in single-core debug builds" ON)
 
 # Override the local Segger flags to OFF when their prerequisites are not met, so the configuration
@@ -66,6 +72,10 @@ if(CONFIG_ENABLE_SEGGER_RTT AND NOT BUILD_TYPE STREQUAL "DEBUG")
     message(STATUS "CONFIG_ENABLE_SEGGER_RTT=ON requires Debug build; disabling for this build.")
     set(CONFIG_ENABLE_SEGGER_RTT OFF)
 endif()
+if(CONFIG_ENABLE_SEGGER_RTT AND NOT CONFIG_NUMBER_OF_CORES EQUAL 1)
+    message(STATUS "CONFIG_ENABLE_SEGGER_RTT=ON requires CONFIG_NUMBER_OF_CORES=1; disabling for this build.")
+    set(CONFIG_ENABLE_SEGGER_RTT OFF)
+endif()
 if(CONFIG_ENABLE_SEGGER_SYSVIEW AND NOT BUILD_TYPE STREQUAL "DEBUG")
     message(STATUS "CONFIG_ENABLE_SEGGER_SYSVIEW=ON requires Debug build; disabling for this build.")
     set(CONFIG_ENABLE_SEGGER_SYSVIEW OFF)
@@ -73,6 +83,9 @@ endif()
 if(CONFIG_ENABLE_SEGGER_SYSVIEW AND NOT CONFIG_NUMBER_OF_CORES EQUAL 1)
     message(STATUS "CONFIG_ENABLE_SEGGER_SYSVIEW=ON requires CONFIG_NUMBER_OF_CORES=1; disabling for this build.")
     set(CONFIG_ENABLE_SEGGER_SYSVIEW OFF)
+endif()
+if(CONFIG_ENABLE_SEGGER_SYSVIEW AND NOT CONFIG_ENABLE_SEGGER_RTT)
+    message(FATAL_ERROR "CONFIG_ENABLE_SEGGER_SYSVIEW=ON requires CONFIG_ENABLE_SEGGER_RTT=ON")
 endif()
 
 # ============================================================================
@@ -87,8 +100,15 @@ set(CONFIG_GDB_IF_BUFFER_SIZE "1024" CACHE STRING
 # Validate CONFIG_GDB_IF_BUFFER_SIZE. Two static buffers of this size live in RAM; the RP2040
 # image is already close to its RAM limit, so the range is capped well below the 64 KiB a
 # uint16_t could express.
-if(CONFIG_GDB_IF_BUFFER_SIZE LESS 64 OR CONFIG_GDB_IF_BUFFER_SIZE GREATER 8192)
-    message(FATAL_ERROR "CONFIG_GDB_IF_BUFFER_SIZE must be between 64 and 8192, got: ${CONFIG_GDB_IF_BUFFER_SIZE}")
+if(NOT CONFIG_GDB_IF_BUFFER_SIZE MATCHES "^[1-9][0-9]*$"
+    OR CONFIG_GDB_IF_BUFFER_SIZE LESS 64
+    OR CONFIG_GDB_IF_BUFFER_SIZE GREATER 8192)
+    message(FATAL_ERROR
+        "CONFIG_GDB_IF_BUFFER_SIZE must be 64..8192 without leading zeros, got: ${CONFIG_GDB_IF_BUFFER_SIZE}")
+endif()
+math(EXPR _gdb_if_pow2_rem "${CONFIG_GDB_IF_BUFFER_SIZE} & (${CONFIG_GDB_IF_BUFFER_SIZE} - 1)")
+if(NOT _gdb_if_pow2_rem EQUAL 0)
+    message(FATAL_ERROR "CONFIG_GDB_IF_BUFFER_SIZE must be a power of 2, got: ${CONFIG_GDB_IF_BUFFER_SIZE}")
 endif()
 
 # ============================================================================
@@ -103,15 +123,18 @@ set(CONFIG_SWO_DECODE_BUFFER_SIZE "1024" CACHE STRING
 # Validate CONFIG_SWO_DECODE_BUFFER_SIZE. The decoder forwards only when the whole buffer fits
 # into the CDC TX FIFO (CFG_TUD_CDC_TX_BUFSIZE = 2048 in config/tinyusb/tusb_config.h), so a
 # larger buffer would never be flushed; traceswodecode.c re-checks this with a _Static_assert.
-if(CONFIG_SWO_DECODE_BUFFER_SIZE LESS 64 OR CONFIG_SWO_DECODE_BUFFER_SIZE GREATER 2048)
+if(NOT CONFIG_SWO_DECODE_BUFFER_SIZE MATCHES "^[1-9][0-9]*$"
+    OR CONFIG_SWO_DECODE_BUFFER_SIZE LESS 256
+    OR CONFIG_SWO_DECODE_BUFFER_SIZE GREATER 2048)
     message(FATAL_ERROR
-        "CONFIG_SWO_DECODE_BUFFER_SIZE must be between 64 and 2048, got: ${CONFIG_SWO_DECODE_BUFFER_SIZE}")
+        "CONFIG_SWO_DECODE_BUFFER_SIZE must be 256..2048 without leading zeros, got: ${CONFIG_SWO_DECODE_BUFFER_SIZE}")
 endif()
 
 # ============================================================================
 # Build Checks
 # ============================================================================
 
+option(MIOLINK_ENABLE_CYW43_LED "Link CYW43 driver and firmware blob for Pico W/Pico 2 W on-board LED" ON)
 option(MIOLINK_WARNINGS_AS_ERRORS "Treat warnings in MioLink sources as errors (used by CI)" OFF)
 
 # ============================================================================
@@ -122,6 +145,7 @@ message(STATUS "=== MioLink Configuration ===")
 message(STATUS "  Board: ${PICO_BOARD}")
 message(STATUS "  Cores: ${CONFIG_NUMBER_OF_CORES}")
 message(STATUS "  FreeRTOS tick: ${CONFIG_FREERTOS_TICK_RATE_HZ} Hz")
+message(STATUS "  CYW43 LED support: ${MIOLINK_ENABLE_CYW43_LED}")
 message(STATUS "  Segger RTT enabled: ${CONFIG_ENABLE_SEGGER_RTT}")
 message(STATUS "  Segger SystemView enabled: ${CONFIG_ENABLE_SEGGER_SYSVIEW}")
 message(STATUS "  GDB IF buffer size: ${CONFIG_GDB_IF_BUFFER_SIZE} bytes")

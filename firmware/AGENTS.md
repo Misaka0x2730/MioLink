@@ -70,7 +70,7 @@ Board selection:
 Other common options:
 
 - `-DCONFIG_NUMBER_OF_CORES=1` or `2`; RP2040 supports at most two cores.
-- `-DCONFIG_FREERTOS_TICK_RATE_HZ=<100..10000>`.
+- `-DCONFIG_FREERTOS_TICK_RATE_HZ=<100..1000>`.
 - `-DCONFIG_ENABLE_SEGGER_RTT=ON/OFF` (firmware self-debug via Segger RTT; distinct from BMP target-RTT proxy, which is always compiled in).
 - `-DCONFIG_ENABLE_SEGGER_SYSVIEW=ON/OFF`; meaningful in debug builds and only enabled for single-core builds.
 - `-DBMP_TARGET_<FAMILY>=ON/OFF` from `firmware/cmake/bmp_targets.cmake` to reduce included Black Magic target families.
@@ -251,7 +251,7 @@ If hardware validation is not possible, say exactly what was built and what rema
 
 ## Embedded Constraints
 
-- FreeRTOS heap is small (`configTOTAL_HEAP_SIZE` is 27 KiB). Avoid new dynamic allocation in hot paths, protocol loops, and ISRs.
+- FreeRTOS heap is small (`configTOTAL_HEAP_SIZE` is 30 KiB on RP2040 / 32 KiB on RP2350). Avoid new dynamic allocation in hot paths, protocol loops, and ISRs.
 - Stack sizes are intentionally tight. If increasing stack or heap use, justify it and consider `monitor rtos_tasksinfo` / `monitor rtos_heapinfo`.
 - Use FreeRTOS `FromISR` APIs from interrupts and preserve `BaseType_t higher_priority_task_woken` / yield behavior.
 - Respect task affinity:

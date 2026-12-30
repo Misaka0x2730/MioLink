@@ -31,10 +31,16 @@
 #include "hardware/sync.h"
 #include "pico/time.h"
 
-#if defined(PICO_CYW43_SUPPORTED)
+#if PLATFORM_AUTO_DETECT
 #include "hardware/adc.h"
+#endif
+
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
 #include "pico/cyw43_arch.h"
 #include "pico/async_context_freertos.h"
+
+#include "FreeRTOS.h"
+#include "task.h"
 #endif
 
 #include "platform.h"
@@ -97,9 +103,16 @@ static const platform_device_type_t device_type = PLATFORM_DEVICE_TYPE_PICO_W; /
 #error "Unable to determine device type"
 #endif
 
+#if PLATFORM_BOARD_MIOLINK || PLATFORM_BOARD_MIOLINK_PICO
+/**
+ * \brief \c true when \c MIOLINK_TYPE_PIN_0 matches the dedicated MioLink family build.
+ */
+static bool s_board_type_matches = false;
+#endif
+
 static const char *platform_ident_ptr = ""; /**< Short product name used by \c platform_ident(). */
 
-#if defined(PICO_CYW43_SUPPORTED)
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
 /**
  * \brief async_context backing the CYW43 driver; created here so its task can be pinned to core 0.
  */
@@ -112,7 +125,7 @@ static bool s_cyw43_ready = false; /**< \c true after \c cyw43_arch_init succeed
  * Private Functions Prototypes
  **********************************************************************************************************************/
 
-#if defined(PICO_CYW43_SUPPORTED)
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
 /**
  * \brief Bring up the CYW43 driver with its worker task pinned to core 0.
  *
@@ -125,13 +138,26 @@ static bool s_cyw43_ready = false; /**< \c true after \c cyw43_arch_init succeed
 static bool platform_cyw43_init(void);
 #endif
 
+#if PLATFORM_IS_MIOLINK_BOARD
+/**
+ * \brief Sample \c MIOLINK_TYPE_PIN_0 with internal pull-up to distinguish MioLink from MioLink_Pico.
+ *
+ * \return \c true when strapped as MioLink (high); \c false when strapped low as MioLink_Pico.
+ */
+static bool platform_probe_miolink_type_strap(void);
+#endif
+
 /**********************************************************************************************************************
  * Private Functions
  **********************************************************************************************************************/
 
-#if defined(PICO_CYW43_SUPPORTED)
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
 static bool platform_cyw43_init(void)
 {
+    if (s_cyw43_ready) {
+        return true;
+    }
+
     async_context_freertos_config_t config = async_context_freertos_default_config();
     config.task_priority = CYW43_TASK_PRIORITY;
     config.task_stack_size = CYW43_TASK_STACK_SIZE;
@@ -139,17 +165,47 @@ static bool platform_cyw43_init(void)
     config.task_core_id = 0;
 #endif
 
-    if (async_context_freertos_init(&s_cyw43_async_context, &config) == false) {
+    /* Suspend scheduling across init + core_num override so async_context_task cannot run on core 0
+     * while core_num still holds core 1's id from async_context_freertos_init(). */
+    vTaskSuspendAll();
+    const bool inited = async_context_freertos_init(&s_cyw43_async_context, &config);
+    if (inited) {
+#if configUSE_CORE_AFFINITY && (configNUMBER_OF_CORES > 1)
+        /* The SDK records the calling core here, but the driver asserts that its IRQ setup runs on the task's core. */
+        s_cyw43_async_context.core.core_num = 0U;
+        __dmb();
+#endif
+    }
+    (void)xTaskResumeAll();
+
+    if (!inited) {
         return false;
     }
-#if configUSE_CORE_AFFINITY && (configNUMBER_OF_CORES > 1)
-    /* The SDK records the calling core here, but the driver asserts that its IRQ setup runs on the task's core. */
-    s_cyw43_async_context.core.core_num = 0U;
-#endif
     cyw43_arch_set_async_context(&s_cyw43_async_context.core);
 
-    s_cyw43_ready = (cyw43_arch_init() == PICO_OK);
-    return s_cyw43_ready;
+    if (cyw43_arch_init() != PICO_OK) {
+        cyw43_arch_set_async_context(NULL);
+        async_context_deinit(&s_cyw43_async_context.core);
+        s_cyw43_ready = false;
+        return false;
+    }
+
+    s_cyw43_ready = true;
+    return true;
+}
+#endif
+
+#if PLATFORM_IS_MIOLINK_BOARD
+static bool platform_probe_miolink_type_strap(void)
+{
+    gpio_init(MIOLINK_TYPE_PIN_0);
+    gpio_set_pulls(MIOLINK_TYPE_PIN_0, true, false);
+    busy_wait_us_32(PLATFORM_STRAP_SETTLE_US);
+
+    const bool is_miolink = gpio_get(MIOLINK_TYPE_PIN_0);
+    gpio_disable_pulls(MIOLINK_TYPE_PIN_0);
+
+    return is_miolink;
 }
 #endif
 
@@ -328,7 +384,12 @@ static const platform_target_pins_t pico_target_pins = {
  * \brief LED GPIO map for the Raspberry Pi Pico used as a debug probe.
  */
 static const platform_led_pins_t pico_led_pins = {
+/* A named SDK board can use GP25 for a different peripheral. The automatic image detects a plain Pico. */
+#if PLATFORM_AUTO_DETECT || (defined(PICO_DEFAULT_LED_PIN) && (PICO_DEFAULT_LED_PIN == PICO_LED_ACT_PIN))
     .act = PICO_LED_ACT_PIN,
+#else
+    .act = PIN_NOT_CONNECTED,
+#endif
     .ser = PIN_NOT_CONNECTED,
     .err = PIN_NOT_CONNECTED,
 };
@@ -410,36 +471,45 @@ void platform_update_hwtype(void)
             gpio_pull_up(PICO_W_DETECT_CYW43_CS_PIN);
             gpio_init(PICO_W_DETECT_CYW43_CS_PIN);
 
-            gpio_pull_down(PICO_VSYS_PIN);
+            gpio_disable_pulls(PICO_VSYS_PIN);
             gpio_init(PICO_VSYS_PIN);
 
             if (adc_result < PICO_W_DETECT_ADC_THRESHOLD) {
+                device_type = PLATFORM_DEVICE_TYPE_PICO_W;
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
                 /* A failed driver init only costs the LED (s_cyw43_ready stays false); the probe
                  * itself keeps working, so this is not fatal. */
                 (void)platform_cyw43_init();
-                device_type = PLATFORM_DEVICE_TYPE_PICO_W;
+#endif
             } else {
+                /* GPIO25 is the activity LED on a plain Pico; clear the CS pull-up left from detection. */
+                gpio_disable_pulls(PICO_W_DETECT_CYW43_CS_PIN);
                 device_type = PLATFORM_DEVICE_TYPE_PICO;
             }
         } else {
-            gpio_init(MIOLINK_TYPE_PIN_0);
-            gpio_set_pulls(MIOLINK_TYPE_PIN_0, true, false);
-
-            busy_wait_us_32(PLATFORM_STRAP_SETTLE_US);
-
-            if (gpio_get(MIOLINK_TYPE_PIN_0)) {
+            if (platform_probe_miolink_type_strap()) {
                 device_type = PLATFORM_DEVICE_TYPE_MIOLINK;
             } else {
                 device_type = PLATFORM_DEVICE_TYPE_MIOLINK_PICO;
             }
         }
     }
+#elif PLATFORM_BOARD_MIOLINK
+    if (platform_hwversion() != HWVERSION_PICO) {
+        s_board_type_matches = platform_probe_miolink_type_strap();
+    }
+#elif PLATFORM_BOARD_MIOLINK_PICO
+    if (platform_hwversion() != HWVERSION_PICO) {
+        s_board_type_matches = (platform_probe_miolink_type_strap() == false);
+    }
 #elif PLATFORM_PICO_W_BOARD
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
     (void)platform_cyw43_init();
+#endif
 #endif
 }
 
-#if defined(PICO_CYW43_SUPPORTED)
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
 bool platform_cyw43_is_ready(void)
 {
     return s_cyw43_ready;
@@ -456,6 +526,7 @@ bool platform_cyw43_is_ready(void)
  */
 int platform_hwversion(void)
 {
+#if PLATFORM_IS_MIOLINK_BOARD
     static int hwversion = PLATFORM_HWVERSION_UNKNOWN;
 
     if (hwversion == PLATFORM_HWVERSION_UNKNOWN) {
@@ -491,6 +562,9 @@ int platform_hwversion(void)
     }
 
     return hwversion;
+#else
+    return HWVERSION_PICO;
+#endif
 }
 
 const platform_target_pins_t *platform_get_target_pins(void)
@@ -500,6 +574,11 @@ const platform_target_pins_t *platform_get_target_pins(void)
     switch (device_type) {
 #if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK
     case PLATFORM_DEVICE_TYPE_MIOLINK: {
+#if PLATFORM_BOARD_MIOLINK
+        if (!s_board_type_matches) {
+            break;
+        }
+#endif
         const int hw_version = platform_hwversion();
         if (hw_version == PLATFORM_MIOLINK_REV_A) {
             p_pins = &miolink_rev_a_target_pins;
@@ -512,7 +591,14 @@ const platform_target_pins_t *platform_get_target_pins(void)
 
 #if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK_PICO
     case PLATFORM_DEVICE_TYPE_MIOLINK_PICO:
-        p_pins = &miolink_pico_target_pins;
+#if PLATFORM_BOARD_MIOLINK_PICO
+        if (!s_board_type_matches) {
+            break;
+        }
+#endif
+        if (platform_hwversion() == PLATFORM_MIOLINK_REV_A) {
+            p_pins = &miolink_pico_target_pins;
+        }
         break;
 #endif
 
@@ -549,6 +635,11 @@ const platform_led_pins_t *platform_get_led_pins(void)
     switch (device_type) {
 #if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK
     case PLATFORM_DEVICE_TYPE_MIOLINK: {
+#if PLATFORM_BOARD_MIOLINK
+        if (!s_board_type_matches) {
+            break;
+        }
+#endif
         const int hw_version = platform_hwversion();
         if (hw_version == PLATFORM_MIOLINK_REV_A) {
             p_pins = &miolink_rev_a_led_pins;
@@ -561,7 +652,14 @@ const platform_led_pins_t *platform_get_led_pins(void)
 
 #if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK_PICO
     case PLATFORM_DEVICE_TYPE_MIOLINK_PICO:
-        p_pins = &miolink_pico_led_pins;
+#if PLATFORM_BOARD_MIOLINK_PICO
+        if (!s_board_type_matches) {
+            break;
+        }
+#endif
+        if (platform_hwversion() == PLATFORM_MIOLINK_REV_A) {
+            p_pins = &miolink_pico_led_pins;
+        }
         break;
 #endif
 
@@ -600,6 +698,11 @@ const platform_vtref_info_t *platform_get_vtref_info(void)
     switch (device_type) {
 #if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK
     case PLATFORM_DEVICE_TYPE_MIOLINK: {
+#if PLATFORM_BOARD_MIOLINK
+        if (!s_board_type_matches) {
+            break;
+        }
+#endif
         /* An unknown revision (unidentified board) has no VTref circuit; NULL is the documented
          * "no monitor" answer and must stay reachable in Debug builds too. */
         const int hw_version = platform_hwversion();
@@ -614,7 +717,14 @@ const platform_vtref_info_t *platform_get_vtref_info(void)
 
 #if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK_PICO
     case PLATFORM_DEVICE_TYPE_MIOLINK_PICO:
-        p_vtref_info = &miolink_pico_vtref_info;
+#if PLATFORM_BOARD_MIOLINK_PICO
+        if (!s_board_type_matches) {
+            break;
+        }
+#endif
+        if (platform_hwversion() == PLATFORM_MIOLINK_REV_A) {
+            p_vtref_info = &miolink_pico_vtref_info;
+        }
         break;
 #endif
 

@@ -1,0 +1,53 @@
+--- a/src/target/adiv5.c
++++ b/src/target/adiv5.c
+@@ -499,5 +499,5 @@
+ 	}
+ 
+-#ifdef CONFIG_NXP
++#if defined(CONFIG_LPC)
+ 	if (dp->target_designer_code == JEP106_MANUFACTURER_NXP)
+ 		lpc55_dp_prepare(dp);
+@@ -555,5 +555,5 @@
+             efm32_aap_probe(ap);
+ #endif
+-#if defined(CONFIG_NXP)
++#if defined(CONFIG_LPC)
+             lpc55_dmap_probe(ap);
+ #endif
+--- a/src/target/cortexm.c
++++ b/src/target/cortexm.c
+@@ -409,6 +409,8 @@
+ 		break;
+ 	case JEP106_MANUFACTURER_STM:
++#if defined(CONFIG_STM)
+ 		PROBE(stm32f1_probe);
+ 		PROBE(stm32f4_probe);
++#endif
+ 		PROBE(stm32h5_probe);
+ 		PROBE(stm32h7_probe);
+@@ -483,5 +485,7 @@
+ 			PROBE(lmi_probe);
+ 			PROBE(ch32f1_probe);
++#if defined(CONFIG_STM)
+ 			PROBE(stm32f1_probe);               /* Care for other STM32F1 clones (?) */
++#endif
+ 			PROBE(lpc15xx_probe);               /* Thanks to JojoS for testing */
+ 			PROBE(mm32f3xx_probe);              /* MindMotion MM32 */
+@@ -504,5 +508,7 @@
+ 			PROBE(lpc546xx_probe);
+ 			PROBE(lpc43xx_probe);
++#if defined(CONFIG_AT32)
+ 			PROBE(at32f40x_probe);
++#endif
+ 			PROBE(at32f43x_probe); /* AT32F435 doesn't survive LPC40xx IAP */
+ 			PROBE(lpc40xx_probe);
+@@ -515,7 +521,9 @@
+ 		break;
+ 	case JEP106_MANUFACTURER_FREMONT:
++#if defined(CONFIG_STM)
+ 		if (target->part_id == 0x410U) { /* Cortex-M3 ROM */
+ 			PROBE(stm32f1_probe);        /* FT32F103x uses STM32F1x peripherals (clone) */
+ 		}
++#endif
+ 		break;
+ 	case ASCII_CODE_FLAG:

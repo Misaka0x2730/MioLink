@@ -81,6 +81,10 @@ extern "C" {
 #define CFG_TUD_ENDPOINT0_SIZE 64
 #endif
 
+#ifndef CFG_TUD_TASK_QUEUE_SZ
+#define CFG_TUD_TASK_QUEUE_SZ 64
+#endif
+
 //------------- CLASS -------------//
 #define CFG_TUD_CDC         2
 #define CFG_TUD_MSC         0

@@ -28,11 +28,14 @@
 #include "general.h"
 
 #include "hardware/gpio.h"
+#include "hardware/resets.h"
+#include "hardware/sync.h"
 #include "hardware/timer.h"
 #include "hardware/watchdog.h"
 #include "pico/bootrom.h"
+#include "pico/multicore.h"
 
-#if defined(PICO_CYW43_SUPPORTED)
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
 #include "pico/cyw43_arch.h"
 #include "pico/async_context.h"
 #endif
@@ -47,11 +50,48 @@
 #include "morse.h"
 #include "serialno.h"
 
+#include <assert.h>
+
+/**********************************************************************************************************************
+ * Private Definitions
+ **********************************************************************************************************************/
+
+#if defined(PICO_RP2350)
+#define ARM_COREDEBUG_DHCSR_ADDR    (0xE000EDF0U) /**< ARMv8-M Debug Halting Control and Status Register. */
+#define ARM_COREDEBUG_C_DEBUGEN_BIT (1UL << 0U)   /**< Halting debug enabled by an attached external debugger. */
+#endif
+
+#if (ENABLE_DEBUG == 1) && defined(PICO_RP2040)
+#define MIOLINK_PANIC_DEBUG_REBOOT_MS (100U) /**< Watchdog fallback timeout when RP2040 faults without a debugger. */
+#endif
+
+/**********************************************************************************************************************
+ * Private Data
+ **********************************************************************************************************************/
+
+static volatile bool s_panic_halted = false; /**< Set by \ref miolink_panic so core 0 stops feeding the watchdog. */
+static bool idle_state = false; /**< Cached idle-LED state used to drive Pico W virtual LED through CYW43. */
+
+/**
+ * \brief Per-writer serial activity; see \ref platform_set_serial_activity.
+ */
+static volatile bool s_serial_activity[PLATFORM_SERIAL_SOURCE_COUNT] = {false};
+
+static int32_t s_ser_led_pin = PIN_NOT_CONNECTED; /**< Cached SER LED GPIO for RAM/ISR-safe updates. */
+static spin_lock_t *s_ser_led_lock = NULL;        /**< Hardware spinlock guarding \ref s_serial_activity. */
+#if defined(PLATFORM_HAS_POWER_SWITCH)
+static uint8_t s_tpwr_enable_pin = PIN_NOT_CONNECTED; /**< Cached TPWR enable GPIO for RAM-safe panic shutdown. */
+#endif
+
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
+static volatile bool s_wifi_led_state = false; /**< Last LED level requested for the Pico W CYW43 LED. */
+#endif
+
 /**********************************************************************************************************************
  * Private Functions Prototypes
  **********************************************************************************************************************/
 
-#if defined(PICO_CYW43_SUPPORTED)
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
 /**
  * \brief async_context worker body: applies the last requested Pico W LED state from the CYW43 task.
  *
@@ -61,30 +101,13 @@
 static void platform_wifi_led_worker_fn(async_context_t *context, async_when_pending_worker_t *worker);
 
 /**
- * \brief Queue a Pico W LED change without blocking the caller.
+ * \brief Notify the CYW43 async_context worker that \ref s_wifi_led_state changed.
  *
  * \c cyw43_arch_gpio_put is an SPI transaction under the CYW43 lock; the GDB task toggles the
- * idle LED twice per packet and the timer task toggles it while running, so the state is only
- * recorded here and applied later by \ref platform_wifi_led_worker_fn in the CYW43 task.
- *
- * \param[in] state Requested LED level.
+ * idle LED twice per packet and the timer task toggles it while running, so the state is
+ * recorded under \c portENTER_CRITICAL() and applied asynchronously by \ref platform_wifi_led_worker_fn.
  */
-static void platform_wifi_led_request(bool state);
-#endif
-
-/**********************************************************************************************************************
- * Private Data
- **********************************************************************************************************************/
-
-static bool idle_state = false; /**< Cached idle-LED state used to drive Pico W virtual LED through CYW43. */
-
-/**
- * \brief Per-writer serial activity; see \ref platform_set_serial_activity.
- */
-static volatile bool s_serial_activity[PLATFORM_SERIAL_SOURCE_COUNT] = {false};
-
-#if defined(PICO_CYW43_SUPPORTED)
-static volatile bool s_wifi_led_state = false; /**< Last LED level requested for the Pico W CYW43 LED. */
+static void platform_wifi_led_notify(void);
 
 /**
  * \brief "When pending" worker that applies \ref s_wifi_led_state; registered once in \ref platform_init.
@@ -92,11 +115,22 @@ static volatile bool s_wifi_led_state = false; /**< Last LED level requested for
 static async_when_pending_worker_t s_wifi_led_worker = {.do_work = platform_wifi_led_worker_fn};
 #endif
 
+/**
+ * \brief Put the nRST GPIO into its asserted or released state.
+ *
+ * With \c reset_state set the pin drives a transistor stage and stays a push-pull output. Otherwise it is the
+ * target's nRST line itself and works as open drain: held high it would override the target's own reset sources.
+ *
+ * \param[in] target_pins  Active pin map; its \c reset pin must be connected.
+ * \param[in] assert_reset \c true to assert reset, \c false to release it.
+ */
+static void platform_nrst_drive(const platform_target_pins_t *target_pins, bool assert_reset);
+
 /**********************************************************************************************************************
  * Private Functions
  **********************************************************************************************************************/
 
-#if defined(PICO_CYW43_SUPPORTED)
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
 static void platform_wifi_led_worker_fn(async_context_t *context, async_when_pending_worker_t *worker)
 {
     (void)context;
@@ -105,10 +139,8 @@ static void platform_wifi_led_worker_fn(async_context_t *context, async_when_pen
     cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, s_wifi_led_state);
 }
 
-static void platform_wifi_led_request(const bool state)
+static void platform_wifi_led_notify(void)
 {
-    s_wifi_led_state = state;
-
     async_context_t *const context = cyw43_arch_async_context();
     if ((context != NULL) && (platform_cyw43_is_ready())) {
         async_context_set_work_pending(context, &s_wifi_led_worker);
@@ -116,9 +148,26 @@ static void platform_wifi_led_request(const bool state)
 }
 #endif
 
+static void platform_nrst_drive(const platform_target_pins_t *const target_pins, const bool assert_reset)
+{
+    if (target_pins->reset_state) {
+        gpio_put(target_pins->reset, assert_reset);
+        gpio_set_dir(target_pins->reset, GPIO_OUT);
+    } else {
+        /* The output latch stays low and only the direction changes, so the pin never drives the line high. */
+        gpio_put(target_pins->reset, false);
+        gpio_set_dir(target_pins->reset, assert_reset ? GPIO_OUT : GPIO_IN);
+    }
+}
+
 /**********************************************************************************************************************
  * Public Functions
  **********************************************************************************************************************/
+
+bool platform_is_panic_halted(void)
+{
+    return s_panic_halted;
+}
 
 /**
  * \brief Pico SDK panic replacement (\c PICO_PANIC_FUNCTION): breaks under a debugger in Debug, reboots in Release.
@@ -132,15 +181,67 @@ void __attribute__((noreturn)) miolink_panic(const char *fmt, ...)
 {
     (void)fmt;
 
-#if ENABLE_DEBUG == 1
-    __breakpoint();
+    (void)save_and_disable_interrupts();
+    s_panic_halted = true;
+    __dmb();
+
+#if defined(PLATFORM_HAS_POWER_SWITCH)
+    /* Drop target power immediately before halting or rebooting on a fault (RAM-cached pin for isr_hardfault). */
+    if (s_tpwr_enable_pin != PIN_NOT_CONNECTED) {
+        /* SIO may still be written by an in-flight command on the other core. Keep the pad low until reset.
+         * TPWR always uses normal OUTOVER. The atomic SET alias is idempotent if both cores panic. */
+        hw_set_bits(&io_bank0_hw->io[s_tpwr_enable_pin].ctrl,
+            IO_BANK0_GPIO0_CTRL_OUTOVER_VALUE_LOW << IO_BANK0_GPIO0_CTRL_OUTOVER_LSB);
+        gpio_put(s_tpwr_enable_pin, false);
+    }
+#endif
+
+#if (ENABLE_DEBUG == 1)
+#if defined(PICO_RP2350)
+    const uint32_t dhcsr = *(const volatile uint32_t *)ARM_COREDEBUG_DHCSR_ADDR;
+    if ((dhcsr & ARM_COREDEBUG_C_DEBUGEN_BIT) != 0U) {
+        __breakpoint();
+    } else {
+        watchdog_reboot(0U, 0U, 0U);
+    }
 #else
-    watchdog_reboot(0, 0, 0);
+    /* ARMv6-M (Cortex-M0+) forbids CPU reads of DHCSR (always reads 0). Arm a short watchdog
+     * with pause_on_debug=true before BKPT: an attached debugger halts here and freezes the
+     * watchdog; without a debugger, non-HardFault callers escalate to isr_hardfault (which
+     * sees s_panic_halted and reboots immediately), and HardFault callers lock up until the
+     * watchdog resets the whole chip (core 0 stops feeding it via s_panic_halted). */
+    watchdog_enable(MIOLINK_PANIC_DEBUG_REBOOT_MS, true);
+    __breakpoint();
+#endif
+#else
+    watchdog_reboot(0U, 0U, 0U);
 #endif
 
     while (1) {
         tight_loop_contents();
     }
+}
+
+/**
+ * \brief Standard C assertion hook replacement: routes Debug \c assert() through \ref miolink_panic.
+ *
+ * Prevents Pico SDK's weak \c __assert_func() from calling Core 1-only newlib stdio (\c weak_raw_printf)
+ * on Core 0 or inside ISRs, and guarantees target power is dropped and the probe halts/reboots cleanly.
+ *
+ * \param[in] file       Source file name (unused).
+ * \param[in] line       Line number (unused).
+ * \param[in] func       Function name (unused).
+ * \param[in] failedexpr Failed assertion expression (unused).
+ */
+void __attribute__((noreturn)) __assert_func(
+    const char *const file, const int line, const char *const func, const char *const failedexpr)
+{
+    (void)file;
+    (void)line;
+    (void)func;
+    (void)failedexpr;
+
+    miolink_panic(NULL);
 }
 
 /**
@@ -151,6 +252,15 @@ void __attribute__((noreturn)) miolink_panic(const char *fmt, ...)
  */
 void isr_hardfault(void)
 {
+#if (ENABLE_DEBUG == 1) && defined(PICO_RP2040)
+    /* Escalated from miolink_panic()'s BKPT probe with no debugger attached: reboot at once. */
+    if (s_panic_halted) {
+        watchdog_reboot(0U, 0U, 0U);
+        while (1) {
+            tight_loop_contents();
+        }
+    }
+#endif
     miolink_panic(NULL);
 }
 
@@ -180,38 +290,66 @@ void vApplicationMallocFailedHook(void)
 
 void platform_set_idle_state(const bool state)
 {
-    const platform_led_pins_t *p_pins = platform_get_led_pins();
+    const platform_led_pins_t *const p_pins = platform_get_led_pins();
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
+    bool need_wifi_update = false;
+#endif
+
+    portENTER_CRITICAL();
+    const bool changed = (idle_state != state);
+    idle_state = state;
+
     if (p_pins != NULL) {
         if (p_pins->act != PIN_NOT_CONNECTED) {
             gpio_put(p_pins->act, state);
         }
-#if defined(PICO_CYW43_SUPPORTED)
-        else if (platform_hwtype() == PLATFORM_DEVICE_TYPE_PICO_W) {
-            if (idle_state != state) {
-                platform_wifi_led_request(state);
-            }
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
+        else if ((platform_hwtype() == PLATFORM_DEVICE_TYPE_PICO_W) && (changed)) {
+            s_wifi_led_state = state;
+            need_wifi_update = true;
         }
 #endif
     }
+    portEXIT_CRITICAL();
 
-    idle_state = state;
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
+    if (need_wifi_update) {
+        platform_wifi_led_notify();
+    }
+#else
+    (void)changed;
+#endif
 }
 
 void platform_toggle_idle_state(void)
 {
-    const platform_led_pins_t *p_pins = platform_get_led_pins();
+    const platform_led_pins_t *const p_pins = platform_get_led_pins();
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
+    bool need_wifi_update = false;
+#endif
+
+    portENTER_CRITICAL();
     idle_state = !idle_state;
+    const bool new_state = idle_state;
 
     if (p_pins != NULL) {
         if (p_pins->act != PIN_NOT_CONNECTED) {
-            gpio_xor_mask(1UL << p_pins->act);
+            gpio_put(p_pins->act, new_state);
         }
-#if defined(PICO_CYW43_SUPPORTED)
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
         else if (platform_hwtype() == PLATFORM_DEVICE_TYPE_PICO_W) {
-            platform_wifi_led_request(idle_state);
+            s_wifi_led_state = new_state;
+            need_wifi_update = true;
         }
 #endif
     }
+    portEXIT_CRITICAL();
+
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
+    if (need_wifi_update) {
+        platform_wifi_led_notify();
+    }
+#endif
 }
 
 void platform_set_error_state(const bool state)
@@ -223,24 +361,24 @@ void platform_set_error_state(const bool state)
     }
 }
 
-void platform_set_serial_activity(const platform_serial_source_t source, const bool state)
+void __not_in_flash_func(platform_set_serial_activity)(const platform_serial_source_t source, const bool state)
 {
-    if (source >= PLATFORM_SERIAL_SOURCE_COUNT) {
+    if ((source >= PLATFORM_SERIAL_SOURCE_COUNT) || (s_ser_led_lock == NULL)) {
         return;
     }
 
+    const uint32_t irq_state = spin_lock_blocking(s_ser_led_lock);
     s_serial_activity[source] = state;
 
     bool any_active = false;
-    for (size_t i = 0; i < PLATFORM_SERIAL_SOURCE_COUNT; i++) {
+    for (size_t i = 0U; i < PLATFORM_SERIAL_SOURCE_COUNT; i++) {
         any_active = ((any_active) || (s_serial_activity[i]));
     }
 
-    const platform_led_pins_t *p_pins = platform_get_led_pins();
-
-    if ((p_pins != NULL) && (p_pins->ser != PIN_NOT_CONNECTED)) {
-        gpio_put(p_pins->ser, any_active);
+    if (s_ser_led_pin != PIN_NOT_CONNECTED) {
+        gpio_put((uint)s_ser_led_pin, any_active);
     }
+    spin_unlock(s_ser_led_lock, irq_state);
 }
 
 /**
@@ -255,7 +393,7 @@ void platform_init(void)
     platform_update_hwtype();
     assert(platform_hwtype() != PLATFORM_DEVICE_TYPE_NOT_SET);
 
-#if defined(PICO_CYW43_SUPPORTED)
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
     if ((platform_hwtype() == PLATFORM_DEVICE_TYPE_PICO_W) && (platform_cyw43_is_ready())) {
         async_context_add_when_pending_worker(cyw43_arch_async_context(), &s_wifi_led_worker);
     }
@@ -273,6 +411,9 @@ void platform_init(void)
 
     const platform_led_pins_t *led_pins = platform_get_led_pins();
     assert(led_pins != NULL);
+
+    s_ser_led_lock = spin_lock_init(spin_lock_claim_unused(true));
+    s_ser_led_pin = led_pins->ser;
 
     if (led_pins->act != PIN_NOT_CONNECTED) {
         gpio_init(led_pins->act);
@@ -297,11 +438,38 @@ void platform_init(void)
 
     if (target_pins->reset != PIN_NOT_CONNECTED) {
         gpio_init(target_pins->reset);
-        gpio_set_dir(target_pins->reset, GPIO_OUT);
-        gpio_put(target_pins->reset, !target_pins->reset_state);
+        if (target_pins->reset_state == false) {
+            /* Released level of the open-drain line; the pad default is a pull-down. */
+            gpio_set_pulls(target_pins->reset, true, false);
+        }
+        platform_nrst_drive(target_pins, false);
+    }
+
+    /* Replace the RP2040/RP2350 power-on pull-down on TDI/TDO and main UART TX/RX with weak pull-ups
+     * so the 74LVC2T45DC A->B buffers on MioLink/MioLink_Pico hold idle TX lines HIGH instead of
+     * driving a continuous low (UART break) when unbound or switched between MAIN and TDI/TDO. */
+    if (target_pins->tdi != PIN_NOT_CONNECTED) {
+        gpio_init(target_pins->tdi);
+        gpio_set_pulls(target_pins->tdi, true, false);
+    }
+    if (target_pins->tdo != PIN_NOT_CONNECTED) {
+        gpio_init(target_pins->tdo);
+        gpio_set_pulls(target_pins->tdo, true, false);
+    }
+    if (target_pins->uart_tx != PIN_NOT_CONNECTED) {
+        gpio_init(target_pins->uart_tx);
+        gpio_set_pulls(target_pins->uart_tx, true, false);
+    }
+    if (target_pins->uart_rx != PIN_NOT_CONNECTED) {
+        gpio_init(target_pins->uart_rx);
+        gpio_set_pulls(target_pins->uart_rx, true, false);
     }
 
     platform_vtref_init();
+#if defined(PLATFORM_HAS_POWER_SWITCH)
+    const platform_vtref_info_t *const p_vtref_info = platform_get_vtref_info();
+    s_tpwr_enable_pin = (p_vtref_info != NULL) ? p_vtref_info->enable_pin : PIN_NOT_CONNECTED;
+#endif
     platform_timing_init();
 
     platform_max_frequency_set(PLATFORM_DEFAULT_FREQUENCY);
@@ -318,17 +486,18 @@ void platform_nrst_set_val(bool assert_reset)
     assert(target_pins != NULL);
 
     if (target_pins->reset != PIN_NOT_CONNECTED) {
+        platform_nrst_drive(target_pins, assert_reset);
         if (assert_reset) {
-            gpio_put(target_pins->reset, target_pins->reset_state);
             platform_delay(10);
-        } else {
-            gpio_put(target_pins->reset, !target_pins->reset_state);
         }
     }
 }
 
 /**
  * \brief Read the current nRST state.
+ *
+ * On boards that wire the GPIO straight to the target this is the level of the line itself, so it also reports a
+ * reset held by the target or by a reset button.
  *
  * \return \c true if reset is currently asserted, accounting for active-low/active-high boards.
  */
@@ -391,16 +560,20 @@ bool platform_spi_chip_select(const uint8_t device_select)
 }
 
 /**
- * \brief SPI transfer stub: echoes the request byte unchanged.
+ * \brief SPI transfer stub: reads back an idle bus (all ones), as an unpopulated flash footprint would.
+ *
+ * Upstream \c onboard_flash_scan ignores the \ref platform_spi_init result and only rejects a JEDEC ID of 0xFF,
+ * so an echoing stub made \c monitor \c spi_scan report a non-existent "Onboard SPI Flash" target.
  *
  * \param[in] bus   Bus id (ignored).
- * \param[in] value Byte to send.
- * \return The same byte.
+ * \param[in] value Byte to send (ignored).
+ * \return Always \c 0xFF.
  */
 uint8_t platform_spi_xfer(const spi_bus_e bus, const uint8_t value)
 {
     (void)bus;
-    return value;
+    (void)value;
+    return 0xFFU;
 }
 
 #if defined(ENABLE_SEGGER_SYSVIEW)
@@ -415,10 +588,7 @@ uint32_t SEGGER_SYSVIEW_X_GetTimestamp(void)
 }
 #endif
 
-/**
- * \brief DFU runtime callback: light the err/act LED as a "rebooted into bootloader" cue, then reset to BOOTSEL.
- */
-void tud_dfu_runtime_reboot_to_dfu_cb(void)
+void platform_dfu_reboot_now(void)
 {
     const platform_led_pins_t *p_pins = platform_get_led_pins();
     uint32_t pin_mask = 0;
@@ -433,11 +603,38 @@ void tud_dfu_runtime_reboot_to_dfu_cb(void)
         }
     }
 
-    /* The bootrom reboots through the watchdog after a short delay, and BOOTSEL must survive a long UF2 copy, so the
-     * application timer must not feed it again: masking this core keeps the timer task, pinned here, off the CPU. */
-    taskENTER_CRITICAL();
+    /* Park core 1 and halt DMA/ADC/PIO/UART before releasing target lines and entering the ROM
+     * bootloader: on RP2040 reset_usb_boot() runs in place without a chip reset and keeps GPIO
+     * latches intact while stopping the TPWR fault supervision timer, and an in-flight GDB command
+     * on core 1 must not re-drive nRST or TPWR after they are released. */
+    (void)save_and_disable_interrupts();
+    multicore_reset_core1();
+#if defined(PLATFORM_HAS_POWER_SWITCH)
+    const platform_vtref_info_t *const p_vtref_info = platform_get_vtref_info();
+    if ((p_vtref_info != NULL) && (p_vtref_info->enable_pin != PIN_NOT_CONNECTED)) {
+        gpio_put(p_vtref_info->enable_pin, false);
+    }
+#endif
+    const platform_target_pins_t *const target_pins = platform_get_target_pins();
+    if ((target_pins != NULL) && (target_pins->reset != PIN_NOT_CONNECTED)) {
+        platform_nrst_drive(target_pins, false);
+    }
+    uint32_t reset_mask = (RESETS_RESET_DMA_BITS | RESETS_RESET_ADC_BITS | RESETS_RESET_PIO0_BITS |
+        RESETS_RESET_PIO1_BITS | RESETS_RESET_UART0_BITS | RESETS_RESET_UART1_BITS);
+#if defined(RESETS_RESET_PIO2_BITS)
+    reset_mask |= RESETS_RESET_PIO2_BITS;
+#endif
+    reset_block(reset_mask);
     watchdog_disable();
 
     /* Error pin is used as boot activity pin, enable all boot modes */
     reset_usb_boot(pin_mask, 0);
+}
+
+/**
+ * \brief DFU runtime callback: defer BOOTSEL entry briefly so TinyUSB completes the EP0 status stage.
+ */
+void tud_dfu_runtime_reboot_to_dfu_cb(void)
+{
+    platform_timing_schedule_dfu_reboot();
 }

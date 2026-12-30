@@ -46,7 +46,7 @@
  * \c pdMS_TO_TICKS truncates, so with \c CONFIG_FREERTOS_TICK_RATE_HZ below 1000 every delay
  * shorter than one tick period collapses to zero: \c vTaskDelay(0) turns into a busy-spin and a
  * zero software-timer period is invalid. Rounding up yields at least one tick for any non-zero
- * \a ms, which keeps the whole 100..10000 Hz range configurable in \c cmake/options.cmake usable.
+ * \a ms, which keeps the whole 100..1000 Hz range configurable in \c cmake/options.cmake usable.
  *
  * \param[in] ms Interval in milliseconds.
  * \return Tick count, never 0 unless \a ms is 0.
@@ -61,6 +61,19 @@
  * \brief Initialise platform timing helpers (timers used by \c platform_timeout_*).
  */
 void platform_timing_init(void);
+
+/**
+ * \brief Reapply the last requested SWD/JTAG interface frequency to PIO state machines.
+ *
+ * Avoids cumulative rounding drift from reading back the quantised divider and feeding it back
+ * into \c platform_max_frequency_set() across repeated transport re-initialisations.
+ */
+void platform_max_frequency_restore(void);
+
+/**
+ * \brief Arm a short deferred reboot into the ROM DFU bootloader so TinyUSB finishes the EP0 status ZLP.
+ */
+void platform_timing_schedule_dfu_reboot(void);
 
 /**
  * \brief Milliseconds remaining until \a target expires.

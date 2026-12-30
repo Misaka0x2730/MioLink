@@ -94,8 +94,7 @@ SECTIONS
     .rodata : {
         /* CYW43 firmware blob and NVRAM: explicit FLASH placement so they
          * do not fall through to .data (RAM) and overflow Pico 2W. */
-        *cyw43-driver/*.c.o*(.rodata.w43439*)
-        *cyw43-driver/*.c.o*(.rodata.wifi_nvram*)
+        *cyw43-driver/*.c.o*(.rodata*)
         /* segments not marked as .flashdata are instead pulled into .data (in RAM) to avoid accidental flash accesses */
         *(SORT_BY_ALIGNMENT(SORT_BY_NAME(.flashdata*)))
         . = ALIGN(4);
@@ -278,7 +277,7 @@ SECTIONS
      */
     .stack1_dummy (NOLOAD):
     {
-        *(.stack1*)
+        KEEP(*(.stack1*))
     } > SCRATCH_X
     .stack_dummy (NOLOAD):
     {
@@ -310,7 +309,11 @@ SECTIONS
     PROVIDE (__llvm_libc_heap_limit = __HeapLimit);
 
     /* Check if data + heap + stack exceeds RAM limit */
-    ASSERT(__StackLimit >= __HeapLimit, "region RAM overflowed")
+    ASSERT(__StackLimit >= __end__, "region RAM overflowed")
+
+    /* Black Magic allocates targets, APs and the flash write buffer from the newlib heap that grows from
+       __end__ towards __StackLimit; fail the link instead of discovering the shortage as an OOM on a target. */
+    ASSERT(__StackLimit >= __end__ + 8K, "newlib heap headroom below 8 KiB, trim RAM users first")
 
     ASSERT( __binary_info_header_end - __logical_binary_start <= 1024, "Binary info must be in first 1024 bytes of the binary")
     ASSERT( __embedded_block_end - __logical_binary_start <= 4096, "Embedded block must be in first 4096 bytes of the binary")

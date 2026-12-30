@@ -32,11 +32,15 @@
 #include "general.h"
 
 #include "platform.h"
+#include "platform_timing.h"
 #include "target_serial.h"
 
 #include "tap_pio.h"
+#include "adiv5_write_pacing.h"
 #include "jtagtap.h"
+#include "jtag_scan.h"
 #include "adiv5.h"
+#include "target.h"
 #include "gdb_packet.h"
 #if defined(PLATFORM_HAS_TRACESWO)
 #include "swo.h"
@@ -117,12 +121,6 @@ typedef enum {
 } target_jtag_set_final_t;
 
 /**********************************************************************************************************************
- * Public Data
- **********************************************************************************************************************/
-
-jtag_proc_s jtag_proc = {0}; /**< Black Magic JTAG procedure vtable, populated by \c jtagtap_init. */
-
-/**********************************************************************************************************************
  * Private Data
  **********************************************************************************************************************/
 
@@ -134,16 +132,19 @@ jtag_proc_s jtag_proc = {0}; /**< Black Magic JTAG procedure vtable, populated b
  */
 static bool s_jtag_ready = false;
 
+/**
+ * \brief The PIO recovered mid-command and the target TAP state is unknown until reset.
+ */
+static bool s_jtag_needs_reset = false;
+
 /**********************************************************************************************************************
  * Private Functions Prototypes
  **********************************************************************************************************************/
 
 /**
- * \brief Whether the JTAG program is loaded and SM0/SM1 still belong to JTAG; see \c swdptap_is_ready.
- *
- * \return \c true when JTAG commands may be issued.
+ * \brief \ref tap_pio_set_recover_hook callback: restore JTAG output pins (TCK/TDI/TMS low) after watchdog recovery.
  */
-static bool jtagtap_is_ready(void);
+static void jtagtap_recover_hook(void);
 
 /**
  * \brief Soft-reset the TAP via a TMS-high sequence (delegates to \c jtagtap_soft_reset).
@@ -221,162 +222,58 @@ static bool jtagtap_next(bool tms, bool tdi);
 static void jtagtap_cycle(bool tms, bool tdi, size_t clock_cycles);
 
 /**********************************************************************************************************************
- * Public Functions
+ * Public Data
  **********************************************************************************************************************/
 
 /**
- * \brief Configure the JTAG PIO program/state machines and populate the \c jtag_proc vtable.
+ * \brief Black Magic JTAG procedure vtable, pre-populated with safe guarded handlers from boot.
+ *
+ * Pre-populating prevents a HardFault when upstream BMDA \c remote.c dispatches \c !JR#,
+ * \c !JT..#, \c !Jc..#, \c !JD..#, \c !Jd..#, or \c !JN..# before the first \ref jtagtap_init.
  */
-void jtagtap_init(void)
-{
-    /* Snapshot the in-use interface frequency before pio_sm_init reprograms the SM's clkdiv
-     * register from the default config (which would otherwise reset the divider to 1.0).
-     * The captured value is reapplied after the SMs are back up. */
-    const uint32_t saved_freq = platform_max_frequency_get();
-
-    /* JTAG reuses TDI/TDO, which the target-serial bridge may currently drive as a UART and SWO
-     * may currently receive on. Both have to let go before we reconfigure the pins as PIO,
-     * otherwise they keep stale ownership of GPIOs we are about to repurpose - and SWO would go
-     * on believing it owns the UART after its input pin stopped being a UART pin. */
-#if defined(PLATFORM_HAS_TRACESWO)
-    if (swo_current_mode != swo_none) {
-        gdb_out("SWO disabled: JTAG uses TDO\n");
-    }
-    swo_deinit(false);
-#endif
-    target_serial_tap_acquire_tdi_tdo();
-
-    tap_pio_disable_all_machines(TAP_PIO_SWD);
-    tap_pio_disable_all_machines(TAP_PIO_JTAG);
-
-    const platform_target_pins_t *target_pins = platform_get_target_pins();
-    assert(target_pins != NULL);
-
-    /* Populate the vtable before the board check: the functions bail out while s_jtag_ready is
-     * false, so upstream jtag_scan (which calls jtag_proc right after this) never sees NULL. */
-    s_jtag_ready = false;
-    jtag_proc.jtagtap_reset = jtagtap_reset;
-    jtag_proc.jtagtap_next = jtagtap_next;
-    jtag_proc.jtagtap_tms_seq = jtagtap_tms_seq;
-    jtag_proc.jtagtap_tdi_tdo_seq = jtagtap_tdi_tdo_seq;
-    jtag_proc.jtagtap_tdi_seq = jtagtap_tdi_seq;
-    jtag_proc.jtagtap_cycle = jtagtap_cycle;
-    jtag_proc.tap_idle_cycles = 1;
-
-    /* See swdptap_init: an unidentified board has no usable pin numbers. */
-    if (platform_board_is_identified() == false) {
-        gdb_out("Board not identified (unknown hardware revision straps): JTAG is unavailable\n");
-        return;
-    }
-
-    if (target_pins->tms_dir != PIN_NOT_CONNECTED) {
-        gpio_init(target_pins->tms_dir);
-        gpio_set_dir(target_pins->tms_dir, GPIO_OUT);
-        gpio_put(target_pins->tms_dir, true);
-    }
-
-    /* Same pad setup as SWD: TCK, TDI and TMS all switch at up to clk_sys / 8. */
-    gpio_init(target_pins->tck);
-    gpio_set_slew_rate(target_pins->tck, GPIO_SLEW_RATE_FAST);
-    pio_gpio_init(TAP_PIO_JTAG, target_pins->tck);
-
-    gpio_init(target_pins->tdo);
-    gpio_set_pulls(target_pins->tdo, true, false);
-    pio_gpio_init(TAP_PIO_JTAG, target_pins->tdo);
-
-    gpio_init(target_pins->tdi);
-    gpio_set_slew_rate(target_pins->tdi, GPIO_SLEW_RATE_FAST);
-    pio_gpio_init(TAP_PIO_JTAG, target_pins->tdi);
-
-    gpio_init(target_pins->tms);
-    gpio_set_slew_rate(target_pins->tms, GPIO_SLEW_RATE_FAST);
-    pio_gpio_init(TAP_PIO_JTAG, target_pins->tms);
-
-    pio_clear_instruction_memory(TAP_PIO_JTAG);
-
-    const uint32_t pindirs_value = (1U << target_pins->tck) | (1U << target_pins->tdi) | (1U << target_pins->tms);
-    const uint32_t pindirs_mask =
-        (1U << target_pins->tck) | (1U << target_pins->tdi) | (1U << target_pins->tdo) | (1U << target_pins->tms);
-    const uint32_t pins_value = 0;
-    const uint32_t pins_mask = (1U << target_pins->tck) | (1U << target_pins->tdi) | (1U << target_pins->tms);
-
-    pio_sm_set_pindirs_with_mask(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pindirs_value, pindirs_mask);
-    pio_sm_set_pins_with_mask(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pins_value, pins_mask);
-
-    tap_pio_disable_input_sync(TAP_PIO_JTAG, target_pins->tdo);
-
-    pio_add_program_at_offset(TAP_PIO_JTAG, &target_jtag_program, target_jtag_program.origin);
-
-    pio_sm_config prog_config = target_jtag_program_get_default_config(0);
-
-    /* JTAG TDI/TDO sequence SM */
-    sm_config_set_in_pins(&prog_config, target_pins->tdo);
-    sm_config_set_out_pins(&prog_config, target_pins->tdi, 1);
-    sm_config_set_sideset_pins(&prog_config, target_pins->tck);
-    sm_config_set_set_pins(&prog_config, target_pins->tms, 1);
-    sm_config_set_out_shift(&prog_config, true, true, JTAG_BITS_PER_BYTE);
-    sm_config_set_in_shift(&prog_config, true, true, JTAG_BITS_PER_BYTE);
-
-    tap_pio_set_restart_pc(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, (uint32_t)target_jtag_program.origin);
-    pio_sm_init(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, target_jtag_program.origin, &prog_config);
-    pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, false);
-
-    /* JTAG TMS sequence SM */
-    sm_config_set_in_pins(&prog_config, target_pins->tdo);
-    sm_config_set_out_pins(&prog_config, target_pins->tms, 1);
-    sm_config_set_sideset_pins(&prog_config, target_pins->tck);
-    sm_config_set_set_pins(&prog_config, target_pins->tdi, 1);
-    sm_config_set_out_shift(&prog_config, true, true, JTAG_BITS_PER_BYTE);
-    sm_config_set_in_shift(&prog_config, true, true, JTAG_BITS_PER_BYTE);
-
-    tap_pio_set_restart_pc(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, (uint32_t)target_jtag_program.origin);
-    pio_sm_init(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, target_jtag_program.origin, &prog_config);
-    pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, false);
-
-    platform_max_frequency_set(saved_freq);
-
-    s_jtag_ready = true;
-    tap_pio_set_transport(TAP_PIO_TRANSPORT_JTAG);
-
-    /* Ensure we're in JTAG mode. Start with a complete SWD reset of at least 50 cycles. */
-    jtagtap_cycle(true, false, 51U);
-    /* Try the deprecated 16-bit SWD-to-JTAG select sequence first. */
-    jtagtap_tms_seq(ADIV5_SWD_TO_JTAG_SELECT_SEQUENCE, 16U);
-    /* Another full SWD reset to complete the legacy path. */
-    jtagtap_cycle(true, false, 51U);
-    /*
-     * Parts that do not implement the deprecated sequence require the
-     * SWD-to-Dormant transition followed by the 128-bit Selection Alert
-     * and the ARM JTAG-DP activation code to leave dormant state.
-     */
-    jtagtap_tms_seq(ADIV5_SWD_TO_DORMANT_SEQUENCE, 16U);
-    jtagtap_tms_seq(0xffU, 8U); /* 8 reset cycles to ensure target is in a happy place */
-    jtagtap_tms_seq(ADIV5_SELECTION_ALERT_SEQUENCE_0, 32U);
-    jtagtap_tms_seq(ADIV5_SELECTION_ALERT_SEQUENCE_1, 32U);
-    jtagtap_tms_seq(ADIV5_SELECTION_ALERT_SEQUENCE_2, 32U);
-    jtagtap_tms_seq(ADIV5_SELECTION_ALERT_SEQUENCE_3, 32U);
-    /*
-     * 4 SWDIOTMS LOW cycles followed by the 8-bit ARM JTAG-DP activation code,
-     * combined into a single 12-bit shift (activation code shifted left by 4).
-     */
-    jtagtap_tms_seq(ADIV5_ACTIVATION_CODE_ARM_JTAG_DP << 4U, 12U);
-}
+jtag_proc_s jtag_proc = {
+    .jtagtap_reset = jtagtap_reset,
+    .jtagtap_next = jtagtap_next,
+    .jtagtap_tms_seq = jtagtap_tms_seq,
+    .jtagtap_tdi_tdo_seq = jtagtap_tdi_tdo_seq,
+    .jtagtap_tdi_seq = jtagtap_tdi_seq,
+    .jtagtap_cycle = jtagtap_cycle,
+    .tap_idle_cycles = 1U,
+};
 
 /**********************************************************************************************************************
  * Private Functions
  **********************************************************************************************************************/
 
-static bool jtagtap_is_ready(void)
+static void jtagtap_recover_hook(void)
 {
-    return ((s_jtag_ready) && (tap_pio_get_transport() == TAP_PIO_TRANSPORT_JTAG));
+    if (jtagtap_is_ready()) {
+        s_jtag_needs_reset = true;
+        const platform_target_pins_t *const target_pins = platform_get_target_pins();
+        if ((target_pins != NULL) && (target_pins->tck != PIN_NOT_CONNECTED) &&
+            (target_pins->tdi != PIN_NOT_CONNECTED) && (target_pins->tdo != PIN_NOT_CONNECTED) &&
+            (target_pins->tms != PIN_NOT_CONNECTED)) {
+            const uint32_t pindirs_value =
+                (1U << target_pins->tck) | (1U << target_pins->tdi) | (1U << target_pins->tms);
+            const uint32_t pindirs_mask = pindirs_value | (1U << target_pins->tdo);
+            pio_sm_set_pindirs_with_mask(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pindirs_value, pindirs_mask);
+            pio_sm_set_pins_with_mask(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, 0U, pindirs_value);
+        }
+    }
 }
 
 static void jtagtap_reset(void)
 {
-    if (!jtagtap_is_ready()) {
+    if ((!s_jtag_ready) || (tap_pio_get_transport() != TAP_PIO_TRANSPORT_JTAG)) {
         return;
     }
 
+    /* Allow the reset sequence itself. A timeout will latch the fault again. */
+    s_jtag_needs_reset = false;
+    /* Test-Logic-Reset changes the IR on every device, including those cached by BMDA. */
+    for (size_t i = 0U; i < JTAG_MAX_DEVS; ++i) {
+        jtag_devs[i].current_ir = UINT32_MAX;
+    }
     jtagtap_soft_reset();
 }
 
@@ -399,12 +296,13 @@ static bool jtagtap_next(const bool tms, const bool tdi)
     uint32_t tdo_word = 0;
     const bool read_ok =
         ((tap_pio_dma_send_uint8(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pio_buffer, data_amount)) &&
-            (tap_pio_get_rx_timeout(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, &tdo_word)));
+            (tap_pio_get_rx_timeout(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, &tdo_word)) &&
+            (tap_pio_wait_for_tx_stall(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ)));
 
     pio_sm_clear_fifos(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ);
     pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, false);
 
-    return (read_ok && (tdo_word != 0));
+    return ((!read_ok) || (tdo_word != 0));
 }
 
 static void jtagtap_tms_seq(const uint32_t tms_states, const size_t ticks)
@@ -493,7 +391,7 @@ static bool jtagtap_tdi_tdo_cmd(
         data_out_cnt = data_bytes;
     }
 
-    if ((data_out != NULL) && (data_out_cnt > 0) && ((ticks % JTAG_BITS_PER_BYTE) != 0)) {
+    if ((completed) && (data_out != NULL) && (data_out_cnt > 0) && ((ticks % JTAG_BITS_PER_BYTE) != 0)) {
         data_out[data_out_cnt - 1] >>= (JTAG_BITS_PER_BYTE - (ticks % JTAG_BITS_PER_BYTE));
     }
 
@@ -533,10 +431,13 @@ static void jtagtap_tdi_tdo_seq(
         const size_t byte_offset = (issued_ticks / JTAG_BITS_PER_BYTE);
 
         if (jtagtap_tdi_tdo_cmd(((data_out != NULL) ? &(data_out[byte_offset]) : NULL),
-                (final_tms && (cmd_ticks == remaining_ticks)), ((data_in != NULL) ? &(data_in[byte_offset]) : NULL),
+                ((final_tms) && (cmd_ticks == remaining_ticks)), ((data_in != NULL) ? &(data_in[byte_offset]) : NULL),
                 cmd_ticks) == false) {
-            /* The watchdog already recovered the state machine; the rest of the sequence would
-             * only time out command after command. */
+            /* A partial DR may already contain an OK ACK. Discard the entire response so
+             * the void TAP callback reports an empty chain or an invalid DP ACK. */
+            if (data_out != NULL) {
+                memset(data_out, 0xFF, JTAG_TICKS_TO_BYTES(clock_cycles));
+            }
             break;
         }
 
@@ -591,4 +492,167 @@ static void jtagtap_cycle(const bool tms, const bool tdi, const size_t clock_cyc
     }
 
     pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, false);
+}
+
+/**********************************************************************************************************************
+ * Public Functions
+ **********************************************************************************************************************/
+
+bool jtagtap_is_ready(void)
+{
+    return ((s_jtag_ready) && (!s_jtag_needs_reset) && (tap_pio_get_transport() == TAP_PIO_TRANSPORT_JTAG));
+}
+
+/**
+ * \brief Configure the JTAG PIO program/state machines and populate the \c jtag_proc vtable.
+ */
+void jtagtap_init(void)
+{
+    /* Populate the vtable before the board check: the functions bail out while s_jtag_ready is
+     * false, so upstream jtag_scan (which calls jtag_proc right after this) never sees NULL. */
+    jtag_proc.jtagtap_reset = jtagtap_reset;
+    jtag_proc.jtagtap_next = jtagtap_next;
+    jtag_proc.jtagtap_tms_seq = jtagtap_tms_seq;
+    jtag_proc.jtagtap_tdi_tdo_seq = jtagtap_tdi_tdo_seq;
+    jtag_proc.jtagtap_tdi_seq = jtagtap_tdi_seq;
+    jtag_proc.jtagtap_cycle = jtagtap_cycle;
+    jtag_proc.tap_idle_cycles = 1;
+    adiv5_write_pacing_reset();
+
+    /* See swdptap_init: an unidentified board has no usable pin numbers. Check before asserting the
+     * TDI/TDO lockout so unknown boards do not latch tdi_tdo_held_by_tap = true or tear down SWO/PIO.
+     * Not gdb_out: BMDA's "!JS#" lands here too, and an unsolicited 'O' packet stalls its reply
+     * for 6 s. */
+    if (platform_board_is_identified() == false) {
+        s_jtag_ready = false;
+        DEBUG_WARN("Board not identified (unknown hardware revision straps): JTAG is unavailable\n");
+        return;
+    }
+
+    const platform_target_pins_t *target_pins = platform_get_target_pins();
+    assert(target_pins != NULL);
+
+    if ((target_pins->tck == PIN_NOT_CONNECTED) || (target_pins->tdi == PIN_NOT_CONNECTED) ||
+        (target_pins->tdo == PIN_NOT_CONNECTED) || (target_pins->tms == PIN_NOT_CONNECTED)) {
+        s_jtag_ready = false;
+        DEBUG_WARN("JTAG is unavailable on this board (missing JTAG pin)\n");
+        return;
+    }
+
+    /* Detach while the previous transport is still active, before reprogramming PIO0 or resetting
+     * the TAP: upstream jtag_discover() calls target_list_free() after jtagtap_reset(), leaving IR
+     * away from IDCODE on repeat scans. */
+    target_list_free();
+    s_jtag_ready = false;
+
+    /* JTAG reuses TDI/TDO, which the target-serial bridge may currently drive as a UART and SWO
+     * may currently receive on. Assert the TAP lockout BEFORE releasing SWO so Core 0 cannot
+     * rebind target_serial onto TDI/TDO in the window between swo_deinit()'s rebind wake-up and
+     * the lockout store. */
+    target_serial_tap_acquire_tdi_tdo();
+#if defined(PLATFORM_HAS_TRACESWO)
+    /* Not gdb_out: BMDA's "!JS#" lands here too, and an unsolicited 'O' packet holds its reply through three 2 s
+     * ACK waits. A later "monitor swo enable" says why SWO is off. */
+    if (swo_current_mode != swo_none) {
+        DEBUG_WARN("SWO disabled: JTAG uses TDO\n");
+    }
+    swo_deinit(false);
+#endif
+
+    tap_pio_disable_all_machines(TAP_PIO_JTAG);
+
+    if (target_pins->tms_dir != PIN_NOT_CONNECTED) {
+        gpio_disable_pulls(target_pins->tms_dir);
+        gpio_put(target_pins->tms_dir, true);
+        gpio_set_dir(target_pins->tms_dir, GPIO_OUT);
+        gpio_set_function(target_pins->tms_dir, GPIO_FUNC_SIO);
+    }
+
+    const uint32_t pindirs_value = (1U << target_pins->tck) | (1U << target_pins->tdi) | (1U << target_pins->tms);
+    const uint32_t pindirs_mask =
+        (1U << target_pins->tck) | (1U << target_pins->tdi) | (1U << target_pins->tdo) | (1U << target_pins->tms);
+    const uint32_t pins_value = 0;
+    const uint32_t pins_mask = (1U << target_pins->tck) | (1U << target_pins->tdi) | (1U << target_pins->tms);
+
+    /* Configure pads and PIO baseline before switching pad muxes to PIO0, avoiding a transient SIO-input float. */
+    gpio_disable_pulls(target_pins->tck);
+    gpio_set_slew_rate(target_pins->tck, GPIO_SLEW_RATE_FAST);
+    gpio_set_pulls(target_pins->tdo, true, false);
+    gpio_disable_pulls(target_pins->tdi);
+    gpio_set_slew_rate(target_pins->tdi, GPIO_SLEW_RATE_FAST);
+    gpio_disable_pulls(target_pins->tms);
+    gpio_set_slew_rate(target_pins->tms, GPIO_SLEW_RATE_FAST);
+
+    pio_sm_set_pindirs_with_mask(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pindirs_value, pindirs_mask);
+    pio_sm_set_pins_with_mask(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, pins_value, pins_mask);
+
+    pio_gpio_init(TAP_PIO_JTAG, target_pins->tck);
+    pio_gpio_init(TAP_PIO_JTAG, target_pins->tdo);
+    pio_gpio_init(TAP_PIO_JTAG, target_pins->tdi);
+    pio_gpio_init(TAP_PIO_JTAG, target_pins->tms);
+
+    pio_clear_instruction_memory(TAP_PIO_JTAG);
+
+    tap_pio_enable_input_sync(TAP_PIO_JTAG, target_pins->tms);
+    tap_pio_disable_input_sync(TAP_PIO_JTAG, target_pins->tdo);
+
+    pio_add_program_at_offset(TAP_PIO_JTAG, &target_jtag_program, target_jtag_program.origin);
+
+    pio_sm_config prog_config = target_jtag_program_get_default_config(0);
+
+    /* JTAG TDI/TDO sequence SM */
+    sm_config_set_in_pins(&prog_config, target_pins->tdo);
+    sm_config_set_out_pins(&prog_config, target_pins->tdi, 1);
+    sm_config_set_sideset_pins(&prog_config, target_pins->tck);
+    sm_config_set_set_pins(&prog_config, target_pins->tms, 1);
+    sm_config_set_out_shift(&prog_config, true, true, JTAG_BITS_PER_BYTE);
+    sm_config_set_in_shift(&prog_config, true, true, JTAG_BITS_PER_BYTE);
+
+    tap_pio_set_restart_pc(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, (uint32_t)target_jtag_program.origin);
+    tap_pio_set_recover_hook(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, jtagtap_recover_hook);
+    pio_sm_init(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, target_jtag_program.origin, &prog_config);
+    pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, false);
+
+    /* JTAG TMS sequence SM */
+    sm_config_set_in_pins(&prog_config, target_pins->tdo);
+    sm_config_set_out_pins(&prog_config, target_pins->tms, 1);
+    sm_config_set_sideset_pins(&prog_config, target_pins->tck);
+    sm_config_set_set_pins(&prog_config, target_pins->tdi, 1);
+    sm_config_set_out_shift(&prog_config, true, true, JTAG_BITS_PER_BYTE);
+    sm_config_set_in_shift(&prog_config, true, true, JTAG_BITS_PER_BYTE);
+
+    tap_pio_set_restart_pc(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, (uint32_t)target_jtag_program.origin);
+    tap_pio_set_recover_hook(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, jtagtap_recover_hook);
+    pio_sm_init(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, target_jtag_program.origin, &prog_config);
+    pio_sm_set_enabled(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, false);
+
+    /* Reapply the exact requested frequency after pio_sm_init() resets CLKDIV to 1.0. */
+    platform_max_frequency_restore();
+
+    s_jtag_needs_reset = false;
+    s_jtag_ready = true;
+    tap_pio_set_transport(TAP_PIO_TRANSPORT_JTAG);
+
+    /* Ensure we're in JTAG mode. Start with a complete SWD reset of at least 50 cycles. */
+    jtagtap_cycle(true, false, 51U);
+    /* Try the deprecated 16-bit SWD-to-JTAG select sequence first. */
+    jtagtap_tms_seq(ADIV5_SWD_TO_JTAG_SELECT_SEQUENCE, 16U);
+    /* Another full SWD reset to complete the legacy path. */
+    jtagtap_cycle(true, false, 51U);
+    /*
+     * Parts that do not implement the deprecated sequence require the
+     * SWD-to-Dormant transition followed by the 128-bit Selection Alert
+     * and the ARM JTAG-DP activation code to leave dormant state.
+     */
+    jtagtap_tms_seq(ADIV5_SWD_TO_DORMANT_SEQUENCE, 16U);
+    jtagtap_tms_seq(0xffU, 8U); /* 8 reset cycles to ensure target is in a happy place */
+    jtagtap_tms_seq(ADIV5_SELECTION_ALERT_SEQUENCE_0, 32U);
+    jtagtap_tms_seq(ADIV5_SELECTION_ALERT_SEQUENCE_1, 32U);
+    jtagtap_tms_seq(ADIV5_SELECTION_ALERT_SEQUENCE_2, 32U);
+    jtagtap_tms_seq(ADIV5_SELECTION_ALERT_SEQUENCE_3, 32U);
+    /*
+     * 4 SWDIOTMS LOW cycles followed by the 8-bit ARM JTAG-DP activation code,
+     * combined into a single 12-bit shift (activation code shifted left by 4).
+     */
+    jtagtap_tms_seq(ADIV5_ACTIVATION_CODE_ARM_JTAG_DP << 4U, 12U);
 }

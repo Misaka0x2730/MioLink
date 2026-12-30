@@ -63,11 +63,33 @@ typedef enum swo_coding {
  * Public Data
  **********************************************************************************************************************/
 
-extern swo_coding_e swo_current_mode; /**< Active SWO mode after the last \c swo_init / \c swo_deinit. */
+extern volatile swo_coding_e swo_current_mode; /**< Active SWO mode after the last \c swo_init / \c swo_deinit. */
 
 /**********************************************************************************************************************
  * Public Functions Prototypes
  **********************************************************************************************************************/
+
+/**
+ * \brief Stop the previous capture and verify the raw IN endpoint can begin a clean stream.
+ *
+ * \return False on a pending old IN transfer, endpoint stall or USB task timeout.
+ */
+bool traceswo_prepare_raw_capture(void);
+
+/**
+ * \brief Check whether the ITM decoder owns CDC 1 IN on either core.
+ *
+ * \return True while an active capture forwards decoded ITM payloads to CDC 1.
+ */
+bool traceswo_uses_cdc(void);
+
+/**
+ * \brief Check whether the decoder may forward bytes to this CDC reader.
+ *
+ * \param[in] session Current CDC 1 session token.
+ * \return False while the previous reader's ITM queue is being retired.
+ */
+bool traceswo_decode_session_is_current(uint32_t session);
 
 /**
  * \brief Configure UART SWO capture: pins, baud, optional DMA, ITM channel mask.
@@ -111,6 +133,13 @@ void traceswo_setmask(uint32_t mask);
 bool traceswo_decode(const void *buf, size_t len, bool flush, bool drop_if_no_space);
 
 /**
+ * \brief Whether the SWO ITM decoder still holds un-flushed decoded bytes in its staging buffer.
+ *
+ * \return \c true if decoded bytes remain buffered pending CDC 1 TX space.
+ */
+bool traceswo_decode_has_pending(void);
+
+/**
  * \brief Discard any partially decoded ITM packet and buffered output; call when a capture (re)starts.
  */
 void traceswo_decode_reset(void);
@@ -142,5 +171,15 @@ uint32_t traceswo_decode_get_dropped(void);
  * \brief Create the FreeRTOS "target_trace" task (claims SWO DMA channels).
  */
 void traceswo_task_init(void);
+
+/**
+ * \brief Core 0 USB callback: clear pending vendor TX FIFO state when the USB device is unmounted.
+ */
+void traceswo_usb_umount_cb(void);
+
+/**
+ * \brief Core 0 USB callback: resume a stalled raw SWO vendor sink after USB bus resume.
+ */
+void traceswo_usb_resume_cb(void);
 
 #endif /* MIOLINK_SWO_H */

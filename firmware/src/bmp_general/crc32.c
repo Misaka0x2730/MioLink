@@ -37,7 +37,7 @@
  * Private Definitions
  **********************************************************************************************************************/
 
-#define CRC32_READ_BUFFER_SIZE      (2048U) /**< Read buffer size; matches the ADIv5 MEM-AP AutoInc range. */
+#define CRC32_READ_BUFFER_SIZE      (512U)  /**< Stack-friendly read chunk size aligned for MEM-AP AutoInc. */
 #define CRC32_KEEPALIVE_INTERVAL_MS (1000U) /**< GDB keepalive interval, in milliseconds, while CRC32 is running. */
 
 /**********************************************************************************************************************
@@ -72,7 +72,7 @@ static uint32_t soft_crc32(uint32_t crc, const uint8_t *bytes, size_t len);
  * \param[out] result Destination for the CRC32 result; written on success.
  * \param[in]  base   Start address of the memory range on the target.
  * \param[in]  len    Number of bytes to checksum.
- * \return \c true on success; \c false if reading target memory failed.
+ * \return \c true on success; \c false if the range wraps or reading target memory failed.
  */
 static bool platform_crc32(target_s *const target, uint32_t *const result, const uint32_t base, const size_t len);
 
@@ -97,58 +97,70 @@ static uint32_t soft_crc32(uint32_t crc, const uint8_t *const bytes, const size_
 
 static bool platform_crc32(target_s *const target, uint32_t *const result, const uint32_t base, const size_t len)
 {
-    uint8_t bytes[CRC32_READ_BUFFER_SIZE] = {0};
+    uint8_t bytes[CRC32_READ_BUFFER_SIZE] __attribute__((aligned(4))) = {0};
 
     uint32_t last_time = platform_time_ms();
     const size_t adjusted_len = len & ~(sizeof(uint32_t) - 1U);
     uint32_t crc = 0xFFFFFFFF;
 
-    dma_ex_claim_channel_if_unclaimed(&crc_dma_channel);
+    if (len == 0U) {
+        *result = crc;
+        return true;
+    }
 
-    dma_channel_config dma_config = dma_channel_get_default_config(crc_dma_channel);
-    channel_config_set_transfer_data_size(&dma_config, DMA_SIZE_32);
-    channel_config_set_read_increment(&dma_config, true);
-    channel_config_set_write_increment(&dma_config, false);
-    channel_config_set_sniff_enable(&dma_config, true);
+    /* Reject ranges crossing the end of the 32-bit target address space before any read. */
+    if ((len - 1U) > (UINT32_MAX - base)) {
+        return false;
+    }
 
-    dma_sniffer_enable(crc_dma_channel, DMA_SNIFF_CTRL_CALC_VALUE_CRC32, true);
-    dma_sniffer_set_byte_swap_enabled(false);
-    dma_sniffer_set_output_reverse_enabled(false);
+    if (adjusted_len != 0U) {
+        dma_ex_claim_channel_if_unclaimed(&crc_dma_channel);
 
-    for (size_t offset = 0; offset < adjusted_len; offset += sizeof(bytes)) {
-        const uint32_t actual_time = platform_time_ms();
-        if ((actual_time - last_time) > CRC32_KEEPALIVE_INTERVAL_MS) {
-            last_time = actual_time;
-            gdb_if_putchar(0, true);
-        }
-        const size_t read_len = MIN(sizeof(bytes), adjusted_len - offset);
-        if (target_mem32_read(target, bytes, base + offset, read_len)) {
-            DEBUG_ERROR("%s: error around address 0x%08" PRIx32 "\n", __func__, (uint32_t)(base + offset));
+        dma_channel_config dma_config = dma_channel_get_default_config((uint)crc_dma_channel);
+        channel_config_set_transfer_data_size(&dma_config, DMA_SIZE_32);
+        channel_config_set_read_increment(&dma_config, true);
+        channel_config_set_write_increment(&dma_config, false);
+        channel_config_set_sniff_enable(&dma_config, true);
+
+        size_t offset = 0U;
+        while (offset < adjusted_len) {
+            const uint32_t actual_time = platform_time_ms();
+            if ((actual_time - last_time) > CRC32_KEEPALIVE_INTERVAL_MS) {
+                last_time = actual_time;
+                gdb_if_putchar(0, true);
+            }
+            const size_t read_len = MIN(sizeof(bytes), adjusted_len - offset);
+            if (target_mem32_read(target, bytes, base + (uint32_t)offset, read_len)) {
+                DEBUG_ERROR("%s: error around address 0x%08" PRIx32 "\n", __func__, (uint32_t)(base + offset));
+                return false;
+            }
+
+            /* Enable sniffer strictly around the non-throwing local RAM DMA pass so raise_exception()
+             * inside target_mem32_read() can never leave the global DMA sniffer enabled. */
+            uint32_t dummy_dst = 0U;
+            dma_sniffer_enable((uint)crc_dma_channel, DMA_SNIFF_CTRL_CALC_VALUE_CRC32, true);
+            dma_sniffer_set_byte_swap_enabled(false);
+            dma_sniffer_set_output_reverse_enabled(false);
+            dma_sniffer_set_output_invert_enabled(false);
+            dma_sniffer_set_data_accumulator(crc);
+            dma_channel_configure((uint)crc_dma_channel, &dma_config, &dummy_dst, bytes, (uint)(read_len / 4U), true);
+            dma_channel_wait_for_finish_blocking((uint)crc_dma_channel);
+            crc = dma_sniffer_get_data_accumulator();
             dma_sniffer_disable();
-            return false;
+            offset += read_len;
         }
-
-        uint32_t dummy_dst = 0;
-
-        dma_sniffer_set_data_accumulator(crc);
-        dma_channel_configure(crc_dma_channel, &dma_config, &dummy_dst, bytes, read_len / 4, true);
-
-        dma_channel_wait_for_finish_blocking(crc_dma_channel);
-        crc = dma_sniffer_get_data_accumulator();
     }
 
     const size_t remainder = len - adjusted_len;
-    if (remainder) {
-        if (target_mem32_read(target, bytes, base + adjusted_len, remainder)) {
+    if (remainder != 0U) {
+        if (target_mem32_read(target, bytes, base + (uint32_t)adjusted_len, remainder)) {
             DEBUG_ERROR("%s: error around address 0x%08" PRIx32 "\n", __func__, (uint32_t)(base + adjusted_len));
-            dma_sniffer_disable();
             return false;
         }
         crc = soft_crc32(crc, bytes, remainder);
     }
     *result = crc;
 
-    dma_sniffer_disable();
     return true;
 }
 
@@ -165,7 +177,7 @@ static bool platform_crc32(target_s *const target, uint32_t *const result, const
  * \param[out]    result Destination for the CRC32 result.
  * \param[in]     base   Start address of the memory range on the target.
  * \param[in]     len    Number of bytes to checksum.
- * \return \c true on success; \c false if reading target memory failed.
+ * \return \c true on success; \c false if the range wraps or reading target memory failed.
  */
 bool bmd_crc32(target_s *const target, uint32_t *const result, const uint32_t base, const size_t len)
 {
@@ -179,7 +191,7 @@ bool bmd_crc32(target_s *const target, uint32_t *const result, const uint32_t ba
     const uint32_t time_elapsed = end_time - start_time;
     DEBUG_INFO("%s: 0x%08" PRIx32 "+%" PRIu32 " -> %" PRIu32 "ms", __func__, base, (uint32_t)len, time_elapsed);
     if ((len >= 512U) && (time_elapsed > 0U)) {
-        const uint32_t speed = len * 1000U / time_elapsed / 1024U;
+        const uint32_t speed = (uint32_t)(((uint64_t)len * 1000ULL) / time_elapsed / 1024ULL);
         DEBUG_INFO(", %" PRIu32 " KiB/s", speed);
     }
     DEBUG_INFO("\n");

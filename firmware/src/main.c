@@ -41,6 +41,7 @@
 #include "usb.h"
 #include "usb_cdc.h"
 #include "gdb_if.h"
+#include "gdb_if_ex.h"
 #include "gdb_main.h"
 #include "target.h"
 #include "exception.h"
@@ -49,6 +50,8 @@
 
 #if defined(ENABLE_RTT)
 #include "rtt.h"
+#include "target_internal.h"
+#include "rtt_if_ex.h"
 #endif
 
 #if defined(PLATFORM_HAS_TRACESWO)
@@ -87,6 +90,9 @@ _Noreturn static void gdb_thread(void *params);
 
 static void bmp_poll_loop(void)
 {
+#if defined(ENABLE_RTT)
+    bool halt_pending = false;
+#endif
     SET_IDLE_STATE(false);
     while ((gdb_target_running) && (cur_target)) {
         gdb_poll_target();
@@ -96,24 +102,79 @@ static void bmp_poll_loop(void)
         if ((!gdb_target_running) || (!cur_target)) {
             break;
         }
-        char c = gdb_if_getchar_to(0);
-        if ((c == '\x03') || (c == '\x04')) {
+        const char c = gdb_if_getchar_to(0);
+        const bool halt_requested = ((c == '\x03') || (c == '\x04'));
+        if (halt_requested) {
             target_halt_request(cur_target);
         }
 #if defined(ENABLE_RTT)
-        if (rtt_enabled) {
+        /* A halt can take several polls. RTT must not resume a target GDB is still waiting to stop. */
+        halt_pending = (halt_pending) || (halt_requested);
+        if ((!halt_pending) && (rtt_enabled) && (!cur_target->flash_mode)) {
             poll_rtt(cur_target);
+            rtt_if_publish_rx();
+            if (!rtt_enabled) {
+                rtt_if_reset();
+            }
         }
 #endif
     }
 
+#if defined(ENABLE_RTT)
+    /* Update attachment immediately if cur_target was destroyed inside gdb_poll_target() so CDC 1
+     * does not buffer down-channel bytes while gdb_packet_receive() blocks for the next command. */
+    rtt_if_set_target_attached((cur_target != NULL) && (!cur_target->flash_mode));
+#endif
+
     SET_IDLE_STATE(true);
-    const gdb_packet_s *const packet = gdb_packet_receive();
+    gdb_packet_s *const packet = gdb_packet_receive();
+    uint32_t disconnect_seq = 0U;
+    const bool disconnect_pending = gdb_if_has_pending_disconnect(&disconnect_seq);
+    const bool dtr_dropped = (gdb_serial_get_dtr() != USB_CDC_DTR_ASSERTED);
+    if ((disconnect_pending) || (dtr_dropped)) {
+        /* A DTR drop or USB bus reset arriving inside CHECKSUM_UPPER/LOWER (noackmode) lets
+         * gdb_packet_receive() return a partial command; replace it in-place with synthetic EOT so
+         * gdb_main() detaches and resets noackmode before Core 0 unblocks the next session's RX FIFO. */
+        packet->data[0] = '\x04';
+        packet->data[1] = '\0';
+        packet->size = 1U;
+        packet->notification = false;
+    }
     /* If port closed and target detached, stay idle */
     if ((packet->data[0] != '\x04') || (cur_target)) {
         SET_IDLE_STATE(false);
+    } else {
+        /* Clear the run state a detach leaves set: gdb_if_getchar() sleeps between these '\x04' answers, so the
+         * timer's run-state toggles would otherwise blink the idle LED while no debugger is connected. */
+        SET_RUN_STATE(false);
     }
+#if defined(ENABLE_RTT)
+    /* A reattach or reset may keep a non-NULL cur_target. Flash mode is handled separately:
+     * keep the route detached throughout programming, then flush on return to the application. */
+    if ((rtt_enabled) && (cur_target != NULL) &&
+        ((packet->data[0] == 'R') || (packet->data[0] == 'r') ||
+            ((packet->size >= 4U) && (memcmp(packet->data, "vRun", 4U) == 0)) ||
+            ((packet->size >= 8U) && (memcmp(packet->data, "vAttach;", 8U) == 0)) ||
+            ((!cur_target->flash_mode) && (packet->size >= 12U) &&
+                ((memcmp(packet->data, "vFlashErase:", 12U) == 0) ||
+                    (memcmp(packet->data, "vFlashWrite:", 12U) == 0))))) {
+        rtt_if_set_target_attached(false);
+        if (!target_serial_flush_usb_rx()) {
+            rtt_enabled = false;
+        }
+    }
+#endif
     gdb_main(packet);
+#if defined(ENABLE_RTT)
+    rtt_if_set_target_attached((cur_target != NULL) && (!cur_target->flash_mode));
+    rtt_if_publish_rx();
+    if (!rtt_enabled) {
+        rtt_if_reset();
+    }
+#endif
+    if (disconnect_pending) {
+        gdb_if_ack_disconnect(disconnect_seq);
+    }
 }
 
 _Noreturn static void gdb_thread(void *params)
@@ -135,6 +196,10 @@ _Noreturn static void gdb_thread(void *params)
 
     xTaskResumeAll();
 
+    /* Ensure tusb_init() has created TinyUSB's internal event queue before GDB or DEBUG output
+     * can defer work onto usb_task. */
+    usb_wait_ready();
+
     while (1) {
         TRY (EXCEPTION_ALL) {
             bmp_poll_loop();
@@ -142,8 +207,26 @@ _Noreturn static void gdb_thread(void *params)
         CATCH () {
         default:
             gdb_put_packet_error(0xffU);
+            /* GDB reads nothing more for this request. The "detached" text gdb_main.c sends while freeing the
+             * current target, like the "Uncaught exception" line upstream prints here, would sit unread, and its
+             * 2 s ACK wait would swallow the start of the next command. */
+            cur_target = NULL;
             target_list_free();
-            gdb_outf("Uncaught exception: %s\n", exception_frame.msg);
+            gdb_target_running = false;
+            SET_RUN_STATE(false);
+#if defined(ENABLE_RTT)
+            rtt_if_set_target_attached(false);
+            rtt_if_publish_rx();
+            rtt_if_reset();
+#endif
+            {
+                uint32_t disconnect_seq = 0U;
+                if (gdb_if_has_pending_disconnect(&disconnect_seq)) {
+                    gdb_set_noackmode(false);
+                    gdb_if_ack_disconnect(disconnect_seq);
+                }
+            }
+            DEBUG_ERROR("Uncaught exception: %s\n", exception_frame.msg);
             morse("TARGET LOST.", true);
         }
     }

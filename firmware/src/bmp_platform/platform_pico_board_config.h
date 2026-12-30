@@ -17,6 +17,9 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#ifndef MIOLINK_PLATFORM_PICO_BOARD_CONFIG_H
+#define MIOLINK_PLATFORM_PICO_BOARD_CONFIG_H
+
 /* Lightweight entry point that pulls in the Pico SDK board header (selected by PICO_BOARD)
  * so the BOARD_* feature flags it defines become visible to consumers regardless of the
  * caller's include order.
@@ -33,9 +36,6 @@
  * empty definitions of the same markers are allowed redefinitions (same body), so there is
  * no -Wmacro-redefined warning.
  */
-
-#ifndef MIOLINK_PLATFORM_PICO_BOARD_CONFIG_H
-#define MIOLINK_PLATFORM_PICO_BOARD_CONFIG_H
 
 /**
  * \brief No-op stub for the Pico SDK CMake board-scanner marker \c pico_board_cmake_set.

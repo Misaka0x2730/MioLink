@@ -1,0 +1,942 @@
+--- a/src/gdb_main.c
++++ b/src/gdb_main.c
+@@ -36,12 +36,17 @@
+ #include "gdb_main.h"
+ #include "target.h"
+ #include "target_internal.h"
++#if defined(CONFIG_CORTEXM)
++#include "cortexm.h"
++#include "cortex_internal.h"
++#endif
+ #include "semihosting.h"
+ #include "command.h"
+ #include "crc32.h"
+ #include "morse.h"
+ #ifdef ENABLE_RTT
+ #include "rtt.h"
++#include "rtt_if_ex.h"
+ #endif
+ 
+ #if ADVERTISE_NOACKMODE == 1
+@@ -113,13 +118,248 @@
+ 	.printf = gdb_target_printf,
+ };
+ 
++/**
++ * \brief Check every digit before decoding a fixed-size field.
++ * \param[in] text Encoded bytes.
++ * \param[in] length Number of characters.
++ * \return True if the entire field consists of pairs of hexadecimal digits.
++ */
++static bool rsp_hex(const char *text, const size_t length)
++{
++    if ((length % 2U) != 0U) {
++        return false;
++    }
++    for (size_t i = 0U; i < length; ++i) {
++        if (!is_hex(text[i])) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/**
++ * \brief Parse a hexadecimal RSP integer without strtoul signs, whitespace or saturation.
++ * \param[in,out] cursor Field start, advanced past the delimiter on success.
++ * \param[out] value Decoded 32-bit number.
++ * \param[in] delimiter Expected delimiter, or NUL for the last field.
++ * \return True for a complete, representable integer.
++ */
++static bool rsp_number(const char **cursor, uint32_t *value, const char delimiter)
++{
++    const char *p = *cursor;
++    uint32_t number = 0U;
++    while (is_hex(*p)) {
++        if (number > (UINT32_MAX >> 4U)) {
++            return false;
++        }
++        number = (number << 4U) | (unhex_digit(*p++));
++    }
++    if ((p == *cursor) || (*p != delimiter)) {
++        return false;
++    }
++    *value = number;
++    *cursor = p + (delimiter != '\0');
++    return true;
++}
++
++/**
++ * \brief Decode an address and count, rejecting transfers that wrap the target address space.
++ * \param[in,out] cursor Start of address, advanced to data or NUL on success.
++ * \param[out] addr Start address.
++ * \param[out] len Transfer size in bytes.
++ * \param[in] delimiter Byte after the count.
++ * \return True for a valid range, including the zero-byte GDB memory probe.
++ */
++static bool rsp_range(const char **cursor, uint32_t *addr, uint32_t *len, const char delimiter)
++{
++    return (rsp_number(cursor, addr, ',')) && (rsp_number(cursor, len, delimiter)) &&
++        ((*len == 0U) || ((*len - 1U) <= (UINT32_MAX - *addr)));
++}
++
++#if defined(CONFIG_CORTEXM)
++/**
++ * \brief Translate target.xml numbers to the packed Cortex-M register file used by the target driver.
++ * \param[in] target Attached Cortex-M.
++ * \param[in] reg RSP register number.
++ * \param[in,out] data Aligned storage for one register.
++ * \param[in] length Write size in bytes, or zero to read.
++ * \return Bytes transferred, or zero on any failure.
++ */
++static size_t rsp_cortexm_reg(target_s *target, const uint32_t reg, uint32_t *data, const size_t length)
++{
++    const bool secure = (target->target_options & CORTEXM_TOPT_TRUSTZONE) != 0U;
++    const uint32_t fpscr = 32U + (secure ? CORTEXM_TRUSTZONE_REG_COUNT : 0U);
++    uint32_t word = reg;
++    size_t width = 4U;
++    if (reg >= fpscr) {
++        if (((target->target_options & CORTEXM_TOPT_FLAVOUR_FLOAT) == 0U) || (reg > (fpscr + 16U))) {
++            return 0U;
++        }
++        word = CORTEXM_GENERAL_REG_COUNT + (fpscr - 32U);
++        if (reg != fpscr) {
++            /* Each D register consists of two consecutive S registers. */
++            width = 8U;
++            word += 1U + (2U * (reg - fpscr - 1U));
++        }
++    } else if (reg >= 32U) {
++        word = CORTEXM_GENERAL_REG_COUNT + (reg - 32U);
++    } else if (reg >= 28U) {
++        if ((length != 0U) && (length != 1U)) {
++            return 0U;
++        }
++        uint32_t special = 0U;
++        if ((target_reg_read(target, CORTEX_REG_SPECIAL, &special, sizeof(special)) != sizeof(special)) ||
++            (target_check_error(target))) {
++            return 0U;
++        }
++        const uint32_t shift = (reg - 28U) * 8U;
++        if (length == 0U) {
++            *data = (special >> shift) & 0xffU;
++            return 1U;
++        }
++        special = (special & ~(0xffU << shift)) | ((*data & 0xffU) << shift);
++        return (target_reg_write(target, CORTEX_REG_SPECIAL, &special, sizeof(special)) == sizeof(special)) ? 1U : 0U;
++    } else if (reg >= 25U) {
++        word = CORTEX_REG_XPSR + (reg - 25U);
++    } else if (reg > CORTEX_REG_PC) {
++        return 0U;
++    }
++
++    if ((length != 0U) && (length != width)) {
++        return 0U;
++    }
++    for (size_t i = 0U; i < (width / sizeof(*data)); ++i) {
++        const size_t bytes = (length == 0U) ? target_reg_read(target, word + i, data + i, sizeof(*data)) :
++                                              target_reg_write(target, word + i, data + i, sizeof(*data));
++        if ((bytes != sizeof(*data)) || (target_check_error(target))) {
++            return 0U;
++        }
++    }
++    return width;
++}
++#endif
++
++/**
++ * \brief Handle p/P without confusing XML register numbers and internal array indices.
++ * \param[in] packet Complete request, including the command byte.
++ */
++static void rsp_register(const gdb_packet_s *packet)
++{
++    const bool write = packet->data[0] == 'P';
++    const char *rest = packet->data + 1U;
++    uint32_t reg = 0U;
++    if ((!rsp_number(&rest, &reg, write ? '=' : '\0')) || (target_regs_size(cur_target) == 0U)) {
++        gdb_put_packet_error(1U);
++        return;
++    }
++    _Alignas(8) uint32_t value[2] = {0};
++    const size_t digits = packet->size - (size_t)(rest - packet->data);
++    if (((write) && (digits == 0U)) || (digits > (2U * sizeof(value))) || (!rsp_hex(rest, digits))) {
++        gdb_put_packet_error(1U);
++        return;
++    }
++    const size_t length = digits / 2U;
++    if (write) {
++        unhexify(value, rest, length);
++    }
++    size_t bytes = 0U;
++#if defined(CONFIG_CORTEXM)
++    if (target_is_cortexm(cur_target)) {
++        bytes = rsp_cortexm_reg(cur_target, reg, value, length);
++    } else
++#endif
++    if (write) {
++        if (!cur_target->reg_write) {
++            gdb_put_packet_empty();
++            return;
++        }
++        if (length == sizeof(uint32_t)) {
++            bytes = target_reg_write(cur_target, reg, value, length);
++        }
++    } else {
++        if (!cur_target->reg_read) {
++            gdb_put_packet_empty();
++            return;
++        }
++        bytes = target_reg_read(cur_target, reg, value, sizeof(value));
++    }
++    if ((target_check_error(cur_target)) || (bytes == 0U) || (bytes > sizeof(value)) ||
++        ((write) && (bytes != length))) {
++        gdb_put_packet_error(1U);
++    } else if (write) {
++        gdb_put_packet_ok();
++    } else {
++        gdb_put_packet_hex(value, bytes);
++    }
++}
++
++/**
++ * \brief Apply an optional RSP resume address before starting the core.
++ *
++ * \param[in] target Halted target.
++ * \param[in] args Arguments after c, s, C or S.
++ * \param[in] signal Whether a signal precedes the optional address.
++ * \return False on a bad request, unsupported PC layout or failed register transfer.
++ */
++static bool prepare_resume(target_s *const target, const char *args, const bool signal)
++{
++    if (signal) {
++        if ((!is_hex(args[0])) || (!is_hex(args[1]))) {
++            return false;
++        }
++        args += 2U;
++        if (*args == '\0') {
++            return true;
++        }
++        if (*args++ != ';') {
++            return false;
++        }
++    } else if (*args == '\0') {
++        return true;
++    }
++#if defined(CONFIG_CORTEXM)
++    uint32_t address = 0U;
++    if ((!target_is_cortexm(target)) || (!is_hex(*args)) || (strlen(args) > 8U) ||
++        (!rsp_number(&args, &address, '\0'))) {
++        return false;
++    }
++    /* Cortex-M executes Thumb instructions. The PC register holds the even instruction address. */
++    address &= ~1U;
++    uint32_t observed = 0U;
++    return (target_reg_write(target, CORTEX_REG_PC, &address, sizeof(address)) == sizeof(address)) &&
++        (target_reg_read(target, CORTEX_REG_PC, &observed, sizeof(observed)) == sizeof(observed)) &&
++        (observed == address) && (!target_check_error(target));
++#else
++    (void)target;
++    return false;
++#endif
++}
++
+ /* execute gdb remote command stored in 'pbuf'. returns immediately, no busy waiting. */
+ int32_t gdb_main_loop(target_controller_s *const tc, const gdb_packet_s *const packet, const bool in_syscall)
+ {
+ 	bool single_step = false;
+ 	const char *rest = NULL;
+ 
+-	/* GDB protocol main loop */
++    /* Only a complete vFlashDone may commit buffered data. End a superseded programming session first. */
++    if ((cur_target) && (cur_target->flash_mode) && (packet->size != 0U) &&
++        ((strchr("cCsSrRk", packet->data[0]) != NULL) ||
++            ((packet->data[0] == 'v') && (strncmp(packet->data, "vFlash", 6U) != 0) &&
++                (strcmp(packet->data, "vCont?") != 0))) &&
++        (!target_flash_abort(cur_target))) {
++        gdb_put_packet_error(1U);
++        return 0;
++    }
++
++    /* Text fields cannot contain a NUL. Binary data begins after the X or vFlashWrite header. */
++    if ((packet->data[0] != 'X') && (strncmp(packet->data, "vFlashWrite:", 12U) != 0) &&
++        (memchr(packet->data, '\0', packet->size) != NULL)) {
++        target_flash_abort(cur_target);
++        gdb_put_packet_error(1U);
++        return 0;
++    }
++
++    /* GDB protocol main loop */
+ 	switch (packet->data[0]) {
+ 	/* Implementation of these is mandatory! */
+ 	case 'g': { /* 'g': Read general registers */
+@@ -127,8 +367,12 @@
+ 		const size_t reg_size = target_regs_size(cur_target);
+ 		if (reg_size) {
+ 			uint8_t *gp_regs = alloca(reg_size);
+-			target_regs_read(cur_target, gp_regs);
+-			gdb_put_packet_hex(gp_regs, reg_size);
++            target_regs_read(cur_target, gp_regs);
++            if (target_check_error(cur_target)) {
++                gdb_put_packet_error(1U);
++            } else {
++                gdb_put_packet_hex(gp_regs, reg_size);
++            }
+ 		} else {
+ 			/**
+ 			 * Register data is unavailable
+@@ -142,9 +386,11 @@
+ 		break;
+ 	}
+ 	case 'm': { /* 'm addr,len': Read len bytes from addr */
+-		uint32_t addr, len;
+-		ERROR_IF_NO_TARGET();
+-		if (read_hex32(packet->data + 1, &rest, &addr, ',') && read_hex32(rest, NULL, &len, READ_HEX_NO_FOLLOW)) {
++		uint32_t addr = 0U;
++        uint32_t len = 0U;
++        ERROR_IF_NO_TARGET();
++        rest = packet->data + 1U;
++        if (rsp_range(&rest, &addr, &len, '\0')) {
+ 			if (len > GDB_PACKET_BUFFER_SIZE / 2U) {
+ 				gdb_put_packet_error(2U);
+ 				break;
+@@ -159,37 +405,50 @@
+ 			gdb_put_packet_error(0xffU);
+ 		break;
+ 	}
+-	case 'G': { /* 'G XX': Write general registers */
+-		ERROR_IF_NO_TARGET();
+-		const size_t reg_size = target_regs_size(cur_target);
+-		if (reg_size) {
+-			uint8_t *gp_regs = alloca(reg_size);
+-			unhexify(gp_regs, packet->data + 1, reg_size);
+-			target_regs_write(cur_target, gp_regs);
+-		}
+-		gdb_put_packet_ok();
+-		break;
+-	}
+-	case 'M': { /* 'M addr,len:XX': Write len bytes to addr */
+-		uint32_t addr = 0;
+-		uint32_t len = 0;
+-		ERROR_IF_NO_TARGET();
+-		if (read_hex32(packet->data + 1, &rest, &addr, ',') && read_hex32(rest, &rest, &len, ':')) {
+-			if (len > (packet->size - (size_t)(rest - packet->data)) / 2U) {
+-				gdb_put_packet_error(2U);
+-				break;
+-			}
+-			DEBUG_GDB("M packet: addr = %" PRIx32 ", len = %" PRIx32 "\n", addr, len);
+-			char *mem = gdb_packet_buffer();
+-			unhexify(mem, rest, len);
+-			if (target_mem32_write(cur_target, addr, mem, len))
+-				gdb_put_packet_error(1U);
+-			else
+-				gdb_put_packet_ok();
+-		} else
+-			gdb_put_packet_error(0xffU);
+-		break;
+-	}
++    case 'G': {
++        ERROR_IF_NO_TARGET();
++        const size_t size = target_regs_size(cur_target);
++        if ((size == 0U) || (packet->size != (1U + 2U * size)) || (!rsp_hex(packet->data + 1U, size * 2U))) {
++            gdb_put_packet_error(1U);
++            break;
++        }
++        uint8_t *const regs = alloca(size);
++        unhexify(regs, packet->data + 1U, size);
++        target_regs_write(cur_target, regs);
++        if (target_check_error(cur_target)) {
++            gdb_put_packet_error(1U);
++        } else {
++            gdb_put_packet_ok();
++        }
++        break;
++    }
++    case 'M':
++    case 'X': {
++        ERROR_IF_NO_TARGET();
++        uint32_t addr = 0U;
++        uint32_t len = 0U;
++        const bool binary = packet->data[0] == 'X';
++        rest = packet->data + 1U;
++        if (!rsp_range(&rest, &addr, &len, ':')) {
++            gdb_put_packet_error(1U);
++            break;
++        }
++        const size_t payload = packet->size - (size_t)(rest - packet->data);
++        if ((binary && (len != payload)) ||
++            ((!binary) && ((len != (payload / 2U)) || (!rsp_hex(rest, payload))))) {
++            gdb_put_packet_error(2U);
++            break;
++        }
++        if (!binary) {
++            rest = unhexify(gdb_packet_buffer(), rest, len);
++        }
++        if ((len != 0U) && (target_mem32_write(cur_target, addr, rest, len))) {
++            gdb_put_packet_error(1U);
++        } else {
++            gdb_put_packet_ok();
++        }
++        break;
++    }
+ 	/*
+ 	 * '[m|M|g|G|c][thread-id]' : Set the thread ID for the given subsequent operation
+ 	 * (we don't actually care which as we only care about the TID for whether to send OK or an error)
+@@ -206,6 +465,7 @@
+ 			gdb_put_packet_error(1U);
+ 		break;
+ 	}
++    case 'S': /* Step with signal. */
+ 	case 's': /* 's [addr]': Single step [start at addr] */
+ 		single_step = true;
+ 		BMD_FALLTHROUGH
+@@ -216,6 +476,10 @@
+ 			break;
+ 		}
+ 
++        if (!prepare_resume(cur_target, packet->data + 1U, (packet->data[0] == 'C') || (packet->data[0] == 'S'))) {
++            gdb_put_packet_error(1U);
++            break;
++        }
+ 		target_halt_resume(cur_target, single_step);
+ 		SET_RUN_STATE(true);
+ 		BMD_FALLTHROUGH
+@@ -240,67 +504,11 @@
+ 	}
+ 
+ 	/* Optional GDB packet support */
+-	case 'p': { /* Read single register */
+-		ERROR_IF_NO_TARGET();
+-		if (cur_target->reg_read) {
+-			uint32_t reg;
+-			if (!read_hex32(packet->data + 1, NULL, &reg, READ_HEX_NO_FOLLOW))
+-				gdb_put_packet_error(0xffU);
+-			else {
+-				uint8_t val[8];
+-				const size_t length = target_reg_read(cur_target, reg, val, sizeof(val));
+-				if (length != 0)
+-					gdb_put_packet_hex(val, length);
+-				else
+-					gdb_put_packet_error(0xffU);
+-			}
+-		} else {
+-			/**
+-			 * Register data is unavailable
+-			 * See: https://sourceware.org/gdb/current/onlinedocs/gdb.html/Packets.html#read-registers-packet
+-			 *
+-			 * ... the stub may also return a string of literal ‘x’ in place of the register data digits,
+-			 * to indicate that the corresponding register’s value is unavailable.
+-			 */
+-			gdb_put_packet_str("xx");
+-		}
+-		break;
+-	}
+-	case 'P': { /* Write single register */
+-		ERROR_IF_NO_TARGET();
+-		if (cur_target->reg_write) {
+-			/*
+-			 * P packets are in the form P[reg]=<value> where [reg] is a hexadecimal-encoded register number
+-			 * and <value> is a hexadecimal encoded value to write to the register. Seeing a register and
+-			 * its value must be present, use tools like strtoul() and unhexify() to extract the value.
+-			 * For now we only support 32-bit targets which have registers the same width, so constrain
+-			 * the value buffer accordingly. If the `=` is missing it's an invalid packet.
+-			 */
+-			uint32_t reg;
+-
+-			/* Extract the register number and check that '=' follows it */
+-			if (!read_hex32(packet->data + 1, &rest, &reg, '=')) {
+-				gdb_put_packet_error(0xffU);
+-				break;
+-			}
+-			const size_t value_length = strlen(rest) / 2U;
+-			/* If the value is bigger than 4 bytes report error */
+-			if (value_length > 4U) {
+-				gdb_put_packet_error(0xffU);
+-				break;
+-			}
+-			uint8_t value[4] = {0};
+-			unhexify(value, rest, value_length);
+-			/* Finally, write the converted value to the target */
+-			if (target_reg_write(cur_target, reg, value, sizeof(value)) != 0)
+-				gdb_put_packet_ok();
+-			else
+-				gdb_put_packet_error(0xffU);
+-		} else {
+-			gdb_put_packet_ok();
+-		}
+-		break;
+-	}
++    case 'p':
++    case 'P':
++        ERROR_IF_NO_TARGET();
++        rsp_register(packet);
++        break;
+ 
+ 	case 'F': /* Semihosting call finished */
+ 		if (in_syscall)
+@@ -349,30 +557,12 @@
+ 			target_reset(cur_target);
+ 		else if (last_target) {
+ 			cur_target = target_attach(last_target, &gdb_controller);
+-			if (cur_target)
++			if (cur_target) {
+ 				morse(NULL, false);
+-			target_reset(cur_target);
++				target_reset(cur_target);
++			}
+ 		}
+ 		break;
+-
+-	case 'X': { /* 'X addr,len:XX': Write binary data to addr */
+-		target_addr32_t addr;
+-		uint32_t len;
+-		ERROR_IF_NO_TARGET();
+-		if (read_hex32(packet->data + 1, &rest, &addr, ',') && read_hex32(rest, &rest, &len, ':')) {
+-			if (len > (packet->size - (size_t)(rest - packet->data))) {
+-				gdb_put_packet_error(2U);
+-				break;
+-			}
+-			DEBUG_GDB("X packet: addr = %" PRIx32 ", len = %" PRIx32 "\n", addr, len);
+-			if (target_mem32_write(cur_target, addr, rest, len))
+-				gdb_put_packet_error(1U);
+-			else
+-				gdb_put_packet_ok();
+-		} else
+-			gdb_put_packet_error(0xffU);
+-		break;
+-	}
+ 
+ 	case 'Q': /* General set packet */
+ 	case 'q': /* General query packet */
+@@ -412,14 +602,18 @@
+ 
+ static void exec_q_rcmd(const char *packet, const size_t length)
+ {
+-	/* calculate size and allocate buffer for command */
+-	const size_t datalen = length / 2U;
+-	// This needs replacing with something more sensible.
+-	// It should be pinging -Wvla among other things, and it failing is straight-up UB
+-	char *data = alloca(datalen + 1U);
+-	/* dehexify command */
+-	unhexify(data, packet, datalen);
+-	data[datalen] = 0; /* add terminating null */
++    if (!rsp_hex(packet, length)) {
++        gdb_put_packet_error(1U);
++        return;
++    }
++    const size_t datalen = length / 2U;
++    char *const data = alloca(datalen + 1U);
++    unhexify(data, packet, datalen);
++    if (memchr(data, '\0', datalen)) {
++        gdb_put_packet_error(1U);
++        return;
++    }
++    data[datalen] = '\0';
+ 
+ 	const int result = command_process(cur_target, data);
+ 	if (result < 0)
+@@ -428,7 +622,7 @@
+ 		gdb_put_packet_ok();
+ 	else {
+ 		gdb_out("Failed\n");
+-		gdb_put_packet_ok();
++		gdb_put_packet_error(1U);
+ 	}
+ }
+ 
+@@ -506,22 +700,49 @@
+ 		return;
+ 	}
+ 
+-	/* Decode the offset into the map being requested */
+-	uint32_t offset = 0;
+-	if (!read_hex32(packet, NULL, &offset, ',')) {
++	/* RSP offsets are byte positions, while the target helper advances by whole XML records. */
++	uint32_t offset = 0U;
++	uint32_t requested = 0U;
++	const char *rest = NULL;
++	if ((!read_hex32(packet, &rest, &offset, ',')) || (!read_hex32(rest, NULL, &requested, '\0')) ||
++		(requested == 0U)) {
+ 		gdb_put_packet_error(1U);
+ 		return;
+ 	}
+ 
+-	/* Grab not more than a GDB packet buffer's worth of data */
++	if (offset < target->map_transfer_offset) {
++		target->map_transfer_offset = 0U;
++	}
+ 	char buffer[GDB_PACKET_BUFFER_SIZE];
+-	const size_t chunk_length = target_mem_map_chunk(target, buffer, ARRAY_LENGTH(buffer), offset);
+-
+-	/* Determine if this was the last chunk so we generate the right kind of packet */
+-	const bool end = target->map_transfer_offset == 0U;
+-
+-	/* And now send the chunk back to the host */
+-	gdb_put_packet(end ? "l" : "m", 1U, buffer, chunk_length, false);
++	while (true) {
++		const uint32_t start = target->map_transfer_offset;
++		const size_t size = target_mem_map_chunk(target, buffer, ARRAY_LENGTH(buffer), start);
++		if ((size == 0U) || (size >= sizeof(buffer))) {
++			target->map_transfer_offset = 0U;
++			gdb_put_packet_error(1U);
++			return;
++		}
++		const size_t skip = offset - start;
++		const bool end = target->map_transfer_offset == 0U;
++		if (skip < size) {
++			const size_t count = MIN(size - skip, requested);
++			const bool last = (end) && (count == (size - skip));
++			if (count < (size - skip)) {
++				/* Retain this record for the next partial read. */
++				target->map_transfer_offset = start;
++			}
++			gdb_put_packet(last ? "l" : "m", 1U, buffer + skip, count, false);
++			return;
++		}
++		if (end) {
++			if (skip == size) {
++				gdb_put_packet_str("l");
++			} else {
++				gdb_put_packet_error(1U);
++			}
++			return;
++		}
++	}
+ }
+ 
+ static void exec_q_feature_read(const char *packet, const size_t length)
+@@ -547,10 +768,9 @@
+ static void exec_q_crc(const char *packet, const size_t length)
+ {
+ 	(void)length;
+-	uint32_t addr;
+-	uint32_t addr_length;
+-	const char *rest = NULL;
+-	if (read_hex32(packet, &rest, &addr, ',') && read_hex32(rest, NULL, &addr_length, READ_HEX_NO_FOLLOW)) {
++    uint32_t addr = 0U;
++    uint32_t addr_length = 0U;
++    if (rsp_range(&packet, &addr, &addr_length, '\0')) {
+ 		if (!cur_target) {
+ 			gdb_put_packet_error(1U);
+ 			return;
+@@ -560,7 +780,9 @@
+ 			gdb_put_packet_error(3U);
+ 		else
+ 			gdb_putpacket_str_f("C%" PRIx32, crc);
+-	}
++    } else {
++        gdb_put_packet_error(1U);
++    }
+ }
+ 
+ /*
+@@ -674,8 +896,9 @@
+ 	(void)length;
+ 
+ 	uint32_t addr;
+-	if (read_hex32(packet, NULL, &addr, READ_HEX_NO_FOLLOW)) {
+-		/* Attach to remote target processor */
++	const char *id = packet;
++    if ((rsp_number(&id, &addr, '\0')) && (addr != 0U)) {
++        /* Attach to remote target processor */
+ 		cur_target = target_attach_n(addr, &gdb_controller);
+ 		if (cur_target) {
+ 			morse(NULL, false);
+@@ -709,41 +932,34 @@
+ 
+ static void exec_v_run(const char *packet, const size_t length)
+ {
+-	(void)length;
+-	/* Parse command line for SYS_GET_CMDLINE semihosting call */
+-	char cmdline[MAX_CMDLINE];
+-	size_t offset = 0;
+-	const char *tok = packet;
+-	if (tok[0] == ';')
+-		++tok;
+-	while (*tok != '\0') {
+-		/* Check if there's space for another character */
+-		if (offset + 1U >= MAX_CMDLINE)
+-			break;
+-		/* Translate ';' delimeters into spaces */
+-		if (tok[0] == ';') {
+-			cmdline[offset++] = ' ';
+-			++tok;
+-			continue;
+-		}
+-		/* If the next thing's a hex digit pair, decode that */
+-		if (is_hex(tok[0U]) && is_hex(tok[1U])) {
+-			unhexify(cmdline + offset, tok, 2U);
+-			/* If the character decoded is ' ' or '\' then prefix it with a leading '\' */
+-			if (cmdline[offset] == ' ' || cmdline[offset] == '\\') {
+-				/* First check if there's space */
+-				if (offset + 2U >= MAX_CMDLINE)
+-					break;
+-				cmdline[offset + 1] = cmdline[offset];
+-				cmdline[offset++] = '\\';
+-			}
+-			++offset;
+-			tok += 2U;
+-			continue;
+-		}
+-		break;
+-	}
+-	cmdline[offset] = '\0';
++    char cmdline[MAX_CMDLINE] = {0};
++    size_t offset = 0U;
++    const char *const end = packet + length;
++    if ((length != 0U) && (*packet++ != ';')) {
++        gdb_put_packet_error(1U);
++        return;
++    }
++    while (packet < end) {
++        char ch = ' ';
++        if (*packet == ';') {
++            ++packet;
++        } else {
++            if (((end - packet) < 2) || (!rsp_hex(packet, 2U))) {
++                gdb_put_packet_error(1U);
++                return;
++            }
++            unhexify(&ch, packet, 1U);
++            packet += 2U;
++            if (((ch == ' ') || (ch == '\\')) && ((offset + 1U) < MAX_CMDLINE)) {
++                cmdline[offset++] = '\\';
++            }
++        }
++        if ((ch == '\0') || ((offset + 1U) >= MAX_CMDLINE)) {
++            gdb_put_packet_error(1U);
++            return;
++        }
++        cmdline[offset++] = ch;
++    }
+ 	/* Reset the semihosting SYS_CLOCK start point */
+ 	semihosting_wallclock_epoch = UINT32_MAX;
+ #ifdef ENABLE_RTT
+@@ -773,103 +989,98 @@
+ 
+ static void exec_v_cont(const char *packet, const size_t length)
+ {
+-	(void)length;
+-	/* Check if this is a "vCont?" packet */
+-	if (packet[0] == '?') {
+-		/*
+-		 * It is, so reply with what we support doing when receiving the command version of this packet.
+-		 *
+-		 * We support 'c' (continue), 'C' (continue + signal), and 's' (step) actions.
+-		 * If we didn't support both 'c' and 'C', then GDB would disable vCont usage even though
+-		 * 'C' doesn't make any sense in our context.
+-		 * See https://github.com/bminor/binutils-gdb/blob/de2efa143e3652d69c278dd1eb10a856593917c0/gdb/remote.c#L6526
+-		 * for more details.
+-		 *
+-		 * TODO: Support the 't' (stop) action needed for non-stop debug so GDB can request a halt.
+-		 */
+-		gdb_put_packet_str("vCont;c;C;s;S;t");
+-		return;
+-	}
+-
+-	/* Otherwise it's a standard `vCont` packet, check if we're presently attached to a target */
+-	if (!cur_target) {
+-		gdb_put_packet_error(1U);
+-		return;
+-	}
+-
+-	bool single_step = false;
+-	switch (packet[1]) {
+-	case 's': /* 's': Single step */
+-		single_step = true;
+-		BMD_FALLTHROUGH
+-	case 'c': /* 'c': Continue */
+-	case 'C': /* 'C sig': Continue with signal */
+-		if (!cur_target) {
+-			gdb_put_packet_str("X1D");
+-			break;
+-		}
+-
+-		target_halt_resume(cur_target, single_step);
+-		SET_RUN_STATE(true);
+-		gdb_target_running = true;
+-		break;
+-	default:
+-		break;
+-	}
++    if ((length == 1U) && (*packet == '?')) {
++        gdb_put_packet_str("vCont;c;C;s;S");
++        return;
++    }
++    if ((!cur_target) || (length == 0U)) {
++        gdb_put_packet_error(1U);
++        return;
++    }
++
++    /* RSP uses the first matching action. This stub exposes just thread 1, in all-stop mode. */
++    char selected = '\0';
++    const char *const end = packet + length;
++    while (packet < end) {
++        if ((*packet++ != ';') || (packet == end)) {
++            gdb_put_packet_error(1U);
++            return;
++        }
++        const char action = *packet++;
++        if ((action == 'S') || (action == 'C')) {
++            if (((end - packet) < 2) || (!is_hex(packet[0])) || (!is_hex(packet[1]))) {
++                gdb_put_packet_error(1U);
++                return;
++            }
++            packet += 2U;
++        } else if ((action != 'c') && (action != 's')) {
++            gdb_put_packet_error(1U);
++            return;
++        }
++        bool matches = true;
++        if ((packet < end) && (*packet == ':')) {
++            ++packet;
++            if (((end - packet) >= 2) && (packet[0] == '-') && (packet[1] == '1')) {
++                packet += 2U;
++            } else {
++                uint32_t thread = 0U;
++                if ((packet == end) || (!is_hex(*packet)) ||
++                    (!read_hex32(packet, &packet, &thread, READ_HEX_NO_FOLLOW))) {
++                    gdb_put_packet_error(1U);
++                    return;
++                }
++                matches = (thread <= 1U);
++            }
++        }
++        if ((matches) && (selected == '\0')) {
++            selected = action;
++        }
++    }
++    if (selected == '\0') {
++        gdb_put_packet_error(1U);
++        return;
++    }
++    target_halt_resume(cur_target, (selected == 's') || (selected == 'S'));
++    SET_RUN_STATE(true);
++    gdb_target_running = true;
+ }
+ 
+ static void exec_v_flash_erase(const char *packet, const size_t length)
+ {
+-	(void)length;
+-	uint32_t addr;
+-	uint32_t len;
+-	const char *rest = NULL;
+-
+-	if (read_hex32(packet, &rest, &addr, ',') && read_hex32(rest, NULL, &len, READ_HEX_NO_FOLLOW)) {
+-		/* Erase Flash Memory */
+-		DEBUG_GDB("Flash Erase %08" PRIX32 " %08" PRIX32 "\n", addr, len);
+-		if (!cur_target) {
+-			gdb_put_packet_error(0xffU);
+-			return;
+-		}
+-
+-		if (target_flash_erase(cur_target, addr, len))
+-			gdb_put_packet_ok();
+-		else {
+-			target_flash_complete(cur_target);
+-			gdb_put_packet_error(0xffU);
+-		}
+-	} else
+-		gdb_put_packet_error(0xffU);
++    const char *const end = packet + length;
++    uint32_t addr = 0U;
++    uint32_t len = 0U;
++    if ((cur_target) && (rsp_range(&packet, &addr, &len, '\0')) && (packet == end) && (len != 0U) &&
++        (target_flash_erase(cur_target, addr, len))) {
++        gdb_put_packet_ok();
++    } else {
++        target_flash_abort(cur_target);
++        gdb_put_packet_error(0xffU);
++    }
+ }
+ 
+ static void exec_v_flash_write(const char *packet, const size_t length)
+ {
+-	uint32_t addr;
+-	const char *rest = NULL;
+-	if (read_hex32(packet, &rest, &addr, ':')) {
+-		/* Write Flash Memory */
+-		const uint32_t count = length - (size_t)(rest - packet);
+-		DEBUG_GDB("Flash Write %08" PRIX32 " %08" PRIX32 "\n", addr, count);
+-		if (cur_target && target_flash_write(cur_target, addr, (const uint8_t *)rest, count))
+-			gdb_put_packet_ok();
+-		else {
+-			target_flash_complete(cur_target);
+-			gdb_put_packet_error(0xffU);
+-		}
+-	} else
+-		gdb_put_packet_error(0xffU);
++    const char *const end = packet + length;
++    uint32_t addr = 0U;
++    if ((cur_target) && (rsp_number(&packet, &addr, ':')) && (packet < end) &&
++        (target_flash_write(cur_target, addr, (const uint8_t *)packet, (size_t)(end - packet)))) {
++        gdb_put_packet_ok();
++    } else {
++        target_flash_abort(cur_target);
++        gdb_put_packet_error(0xffU);
++    }
+ }
+ 
+ static void exec_v_flash_done(const char *packet, const size_t length)
+ {
+-	(void)packet;
+-	(void)length;
+-	/* Commit flash operations. */
+-	if (target_flash_complete(cur_target))
+-		gdb_put_packet_ok();
+-	else
+-		gdb_put_packet_error(0xffU);
++    (void)packet;
++    if ((cur_target) && (length == 0U) && (target_flash_complete(cur_target))) {
++        gdb_put_packet_ok();
++    } else {
++        target_flash_abort(cur_target);
++        gdb_put_packet_error(0xffU);
++    }
+ }
+ 
+ static void exec_v_stopped(const char *packet, const size_t length)
+@@ -898,7 +1109,12 @@
+ static void handle_v_packet(const gdb_packet_s *const packet)
+ {
+ 	if (exec_command(packet->data, packet->size, v_commands))
+-		return;
++        return;
++    if (strncmp(packet->data, "vFlash", 6U) == 0) {
++        target_flash_abort(cur_target);
++        gdb_put_packet_error(1U);
++        return;
++    }
+ 
+ #ifndef DEBUG_GDB_IS_NOOP
+ 	/*
+@@ -965,11 +1181,14 @@
+ 	}
+ 
+ 	/* poll target */
+-	target_addr64_t watch;
+-	target_halt_reason_e reason = target_halt_poll(cur_target, &watch);
+-	if (!reason)
+-		return;
+-
++	target_addr64_t watch = 0;
++	const target_halt_reason_e reason = target_halt_poll(cur_target, &watch);
++	if (reason != TARGET_HALT_RUNNING)
++		miolink_gdb_report_halt(reason, watch);
++}
++
++void miolink_gdb_report_halt(const target_halt_reason_e reason, const target_addr64_t watch)
++{
+ 	/* switch polling off */
+ 	gdb_target_running = false;
+ 	SET_RUN_STATE(0);
+--- a/src/gdb_packet.c
++++ b/src/gdb_packet.c
+@@ -279,7 +279,8 @@
+ 			break;
+ 		}
+ 
+-		if (packet->size >= GDB_PACKET_BUFFER_SIZE)
++		/* data[] includes a spare byte for the NUL after a full-size payload. */
++		if (packet->size >= sizeof(packet->data))
+ 			/* Buffer overflow, restart packet capture */
+ 			state = PACKET_IDLE;
+ 	}

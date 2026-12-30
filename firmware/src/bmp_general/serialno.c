@@ -34,6 +34,21 @@
 
 #include "serialno.h"
 
+#include <string.h>
+
+/**********************************************************************************************************************
+ * Private Definitions
+ **********************************************************************************************************************/
+
+/**
+ * \brief Storage for the full board ID as hex digits plus the terminating NUL.
+ */
+#define SERIALNO_BOARD_ID_STRING_SIZE ((PICO_UNIQUE_BOARD_ID_SIZE_BYTES * 2U) + 1U)
+
+/* macOS names a CDC port after the serial number only up to 14 characters; longer ones get a location-based name. */
+_Static_assert(DFU_SERIAL_LENGTH <= 15U, "serial number too long for serial-based port names on macOS");
+_Static_assert(DFU_SERIAL_LENGTH <= SERIALNO_BOARD_ID_STRING_SIZE, "serial number longer than the board ID");
+
 /**********************************************************************************************************************
  * Public Data
  **********************************************************************************************************************/
@@ -45,9 +60,12 @@ char serial_no[DFU_SERIAL_LENGTH] = {0}; /**< USB / DFU serial number string fil
  **********************************************************************************************************************/
 
 /**
- * \brief Populate \c serial_no from the RP2040 unique board ID.
+ * \brief Populate \c serial_no with the low-order hex digits of the unique board ID.
  */
 void read_serial_number(void)
 {
-    pico_get_unique_board_id_string(serial_no, sizeof(serial_no));
+    char board_id[SERIALNO_BOARD_ID_STRING_SIZE] = {0};
+
+    pico_get_unique_board_id_string(board_id, sizeof(board_id));
+    memcpy(serial_no, &(board_id[sizeof(board_id) - sizeof(serial_no)]), sizeof(serial_no));
 }

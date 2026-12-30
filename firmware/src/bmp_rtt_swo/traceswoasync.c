@@ -33,16 +33,22 @@
 #include "uart_ex.h"
 
 #include "platform.h"
+#include "platform_timing.h"
 
 #include "FreeRTOS.h"
+#include "semphr.h"
 #include "task.h"
 #include "tusb.h"
+#include "device/usbd_pvt.h"
 
 #include "uart_bridge.h"
+#include "usb.h"
 #include "usb_cdc.h"
 #include "target_serial.h"
 #include "swo.h"
 #include "gdb_packet.h"
+
+#include <stdatomic.h>
 
 /**********************************************************************************************************************
  * Private Definitions
@@ -71,7 +77,8 @@
 #define TRACESWO_RX_DMA_MAX_TIMEOUT      (UART_BRIDGE_DEFAULT_RX_DMA_MAX_TIMEOUT_MS)
 #define TRACESWO_TASK_NOTIFY_WAIT_PERIOD (portMAX_DELAY) /**< Notification wait period for the trace task. */
 
-#define TRACESWO_VENDOR_INTERFACE (0) /**< TinyUSB vendor interface index used to stream SWO bytes. */
+#define TRACESWO_VENDOR_INTERFACE    (0)    /**< TinyUSB vendor interface index used to stream SWO bytes. */
+#define TRACESWO_USB_SYNC_TIMEOUT_MS (100U) /**< Bounded wait (ms) for synchronous vendor USB operations. */
 
 /**********************************************************************************************************************
  * Private Types
@@ -88,6 +95,17 @@ typedef enum trace_binding {
     TRACE_BINDING_COUNT,       /**< Number of entries in \ref s_trace_bindings. */
 } trace_binding_e;
 
+/**
+ * \brief Deferred vendor endpoint TX request executed on \c usb_task.
+ */
+typedef struct {
+    const uint8_t *data; /**< Buffer to transmit. */
+    size_t len;          /**< Number of bytes in \c data. */
+    bool flush;          /**< Whether to flush the vendor endpoint after writing. */
+    bool allow_drop;     /**< Allow partial writes when vendor TX FIFO is full. */
+    bool result;         /**< Resulting status set by the deferred callback. */
+} traceswo_vendor_tx_req_t;
+
 /**********************************************************************************************************************
  * Private Data
  **********************************************************************************************************************/
@@ -103,13 +121,30 @@ static uint8_t uart_rx_buf[TRACESWO_RX_DMA_NUMBER_OF_BUFFERS][TRACESWO_RX_DMA_BU
  * Alignment matches the ring-wrap window (count * sizeof(uint32_t)) used by
  * \c channel_config_set_ring inside the bridge.
  */
-static uint8_t *uart_dma_rx_ctrl_block_info[TRACESWO_RX_DMA_NUMBER_OF_BUFFERS + 1]
+static uint8_t *uart_dma_rx_ctrl_block_info[TRACESWO_RX_DMA_NUMBER_OF_BUFFERS]
     __attribute__((aligned(TRACESWO_RX_DMA_NUMBER_OF_BUFFERS * sizeof(uint32_t)))) = {0};
 
 static uart_bridge_ctx_t s_trace_ctx = {0}; /**< UART-bridge context for the SWO RX path. */
 
-static bool traceswo_decoding = false;    /**< When \c true, decode ITM stream instead of raw forwarding. */
-static TaskHandle_t traceswo_task = NULL; /**< Handle of the SWO worker task. */
+static _Atomic(bool) traceswo_decoding = false; /**< When \c true, decode ITM stream instead of raw forwarding. */
+static TaskHandle_t traceswo_task = NULL;       /**< Handle of the SWO worker task. */
+
+/**
+ * \brief Binary semaphore signalling completion of a Core 0 deferred vendor FIFO clear.
+ */
+static SemaphoreHandle_t s_vendor_clear_done = NULL;
+static usb_sync_ctx_t s_vendor_clear_sync_ctx = {0}; /**< Sync-call context for vendor FIFO clear on \c usb_task. */
+
+/**
+ * \brief Binary semaphore signalling completion of a deferred vendor endpoint TX operation on \c usb_task.
+ */
+static SemaphoreHandle_t s_vendor_tx_done = NULL;
+static usb_sync_ctx_t s_vendor_tx_sync_ctx = {0}; /**< Sync-call context for vendor TX on \c usb_task. */
+
+/**
+ * \brief Active vendor TX request executed in \c usb_task context for \c target_trace.
+ */
+static traceswo_vendor_tx_req_t s_vendor_tx_req = {0};
 
 static volatile uint32_t s_usb_dropped_bytes = 0; /**< Raw SWO bytes truncated because the vendor FIFO was full. */
 
@@ -117,20 +152,91 @@ static volatile uint32_t s_usb_dropped_bytes = 0; /**< Raw SWO bytes truncated b
  * \brief Set when the raw SWO sink was refused by a full vendor IN FIFO; cleared when the next IN packet leaves.
  */
 static volatile bool s_usb_tx_stalled = false;
+static _Atomic(uint32_t) s_vendor_session = 0U; /**< Raw trace session published by the USB task. */
+static _Atomic(uint32_t) s_raw_rx_session = 0U; /**< Vendor session owning queued SWO bytes. */
+static _Atomic(uint32_t) s_decode_rx_session = 0U; /**< CDC reader owning queued ITM bytes. */
+
+/**
+ * \brief Set when decoded SWO was refused by a full CDC 1 IN FIFO; cleared on TX complete / close / unmount.
+ */
+static volatile bool s_cdc_tx_stalled = false;
+
+/**
+ * \brief Mutex serialising \c traceswo_decoding and \c traceswodecode state across Core 0 (\c traceswo_thread) and
+ * Core 1 (\c gdb_thread).
+ */
+static SemaphoreHandle_t s_decode_mutex = NULL;
 
 /**
  * \brief Active SWO mode after the last \c swo_init / \c swo_deinit.
  */
-swo_coding_e swo_current_mode = swo_none;
+volatile swo_coding_e swo_current_mode = swo_none;
+
+/**
+ * Single hardware binding for the SWO UART.  Pin numbers are filled in
+ * \ref traceswo_task_init from \c platform_get_target_pins(); the bridge treats this
+ * array as read-only after that.  \c tdi is intentionally forced back to \c SIO when
+ * the binding becomes active so the pin does not drive while \c uart0 is in SWO mode.
+ *
+ * The UART NVIC handler is owned by the bridge and dispatched from its central
+ * per-UART ISR thunk; this binding only describes the GPIO map and the target UART.
+ */
+static uart_bridge_binding_t s_trace_bindings[TRACE_BINDING_COUNT] = {
+    [TRACE_BINDING_IDX_SWO] =
+        {
+            .uart = TRACESWO_UART,
+            .pins =
+                {
+                    [UART_BRIDGE_BINDING_PIN_TX] = {-1, GPIO_FUNC_SIO},
+                    [UART_BRIDGE_BINDING_PIN_RX] = {-1, GPIO_FUNC_UART},
+                },
+        },
+};
 
 /**********************************************************************************************************************
  * Private Functions Prototypes
  **********************************************************************************************************************/
 
 /**
+ * \brief Core 0 USB-task callback clearing the vendor TX FIFO safely on the USB owner core.
+ *
+ * \param[out] param Pointer to a boolean set if the endpoint is ready after clearing the FIFO.
+ */
+static void traceswo_vendor_clear_on_usb_core(void *param);
+
+/**
+ * \brief Write and optionally flush raw SWO bytes directly inside \c usb_task.
+ *
+ * \param[in] data              Buffer of SWO bytes to forward.
+ * \param[in] len               Number of bytes in \a data.
+ * \param[in] flush             Force USB FIFO flush after writing.
+ * \param[in] allow_drop_buffer Allow partial transmission when USB write space is insufficient.
+ * \return \c true if the call was accepted (full or partial); \c false on stall.
+ */
+static bool traceswo_send_to_usb_on_usb_core(
+    const uint8_t *data, const size_t len, const bool flush, const bool allow_drop_buffer);
+
+/**
+ * \brief Core 0 USB-task deferred callback executing \ref traceswo_send_to_usb_on_usb_core.
+ *
+ * \param[in] param Pointer to \ref traceswo_vendor_tx_req_t.
+ */
+static void traceswo_vendor_tx_cb_on_usb_core(void *param);
+
+/**
  * \brief Update the serial-activity LED based on the bridge \c rx_ongoing flag.
  */
 static void traceswo_update_led(void);
+
+/**
+ * \brief Resume a stalled decoded-SWO sink when CDC 1 IN drains or back-pressure clears on close/unmount.
+ */
+static void traceswo_cdc_tx_unblock_cb(void);
+
+/**
+ * \brief Flush staged ITM output after an RX event or when a burst ended on an exact DMA slot boundary.
+ */
+static void traceswo_flush_pending(void);
 
 /**
  * \brief Push raw SWO bytes into the TinyUSB vendor interface, optionally dropping on back-pressure.
@@ -141,7 +247,7 @@ static void traceswo_update_led(void);
  * \param[in] allow_drop_buffer Allow partial transmission when USB write space is insufficient.
  * \return \c true if the call was accepted (full or partial); \c false on stall.
  */
-static bool traceswo_send_to_usb(uint8_t *data, size_t len, bool flush, bool allow_drop_buffer);
+static bool traceswo_send_to_usb(const uint8_t *data, size_t len, bool flush, bool allow_drop_buffer);
 
 /**
  * \brief UART-bridge sink callback: either decode ITM or forward raw bytes to USB.
@@ -169,31 +275,6 @@ static void trace_on_rx_active(uart_bridge_ctx_t *ctx);
  * \param[in] params Unused FreeRTOS parameter.
  */
 static void traceswo_thread(void *params);
-
-/**********************************************************************************************************************
- * Private Data
- **********************************************************************************************************************/
-
-/**
- * Single hardware binding for the SWO UART.  Pin numbers are filled in
- * \ref traceswo_task_init from \c platform_get_target_pins(); the bridge treats this
- * array as read-only after that.  \c tdi is intentionally forced back to \c SIO when
- * the binding becomes active so the pin does not drive while \c uart0 is in SWO mode.
- *
- * The UART NVIC handler is owned by the bridge and dispatched from its central
- * per-UART ISR thunk; this binding only describes the GPIO map and the target UART.
- */
-static uart_bridge_binding_t s_trace_bindings[TRACE_BINDING_COUNT] = {
-    [TRACE_BINDING_IDX_SWO] =
-        {
-            .uart = TRACESWO_UART,
-            .pins =
-                {
-                    [UART_BRIDGE_BINDING_PIN_TX] = {-1, GPIO_FUNC_SIO},
-                    [UART_BRIDGE_BINDING_PIN_RX] = {-1, GPIO_FUNC_UART},
-                },
-        },
-};
 
 /**
  * \brief UART-bridge configuration for the SWO trace channel.
@@ -240,26 +321,84 @@ static void traceswo_update_led(void)
     platform_set_serial_activity(PLATFORM_SERIAL_SOURCE_SWO, s_trace_ctx.rx_ongoing);
 }
 
-static bool traceswo_send_to_usb(uint8_t *data, const size_t len, const bool flush, const bool allow_drop_buffer)
+static void traceswo_cdc_tx_unblock_cb(void)
 {
+    const bool reset = (traceswo_decoding) && (target_serial_get_tx_session() != s_decode_rx_session);
+    if ((s_cdc_tx_stalled) || (reset)) {
+        s_cdc_tx_stalled = false;
+        if (traceswo_task != NULL) {
+            xTaskNotify(traceswo_task, USB_CDC_NOTIF_SERIAL_RX_AVAILABLE, eSetBits);
+        }
+    }
+}
+
+static bool traceswo_send_to_usb_on_usb_core(
+    const uint8_t *data, const size_t len, bool flush, const bool allow_drop_buffer)
+{
+    if ((s_raw_rx_session != s_vendor_session) || (usb_get_config() != USB_CONFIG_STATE_CONFIGURED)) {
+        return true;
+    }
+
     bool result = false;
-    const uint32_t write_available = tud_vendor_n_write_available(TRACESWO_VENDOR_INTERFACE);
+    uint32_t written = 0U;
+    uint32_t write_available = tud_vendor_n_write_available(TRACESWO_VENDOR_INTERFACE);
+
+    if (write_available < len) {
+        /* Flush any short unflushed packet so TinyUSB starts an IN transfer and tx_cb can wake us. */
+        (void)tud_vendor_n_write_flush(TRACESWO_VENDOR_INTERFACE);
+        write_available = tud_vendor_n_write_available(TRACESWO_VENDOR_INTERFACE);
+    }
 
     if (write_available < len) {
         if (allow_drop_buffer) {
-            tud_vendor_n_write(TRACESWO_VENDOR_INTERFACE, data, write_available);
-            s_usb_dropped_bytes += (uint32_t)(len - write_available);
+            if (write_available > 0U) {
+                written = tud_vendor_n_write(TRACESWO_VENDOR_INTERFACE, data, write_available);
+            }
+            s_usb_dropped_bytes += (uint32_t)(len - written);
             result = true;
         }
+    } else if (len > 0U) {
+        written = tud_vendor_n_write(TRACESWO_VENDOR_INTERFACE, data, len);
+        result = (written == len);
     } else {
-        result = (tud_vendor_n_write(TRACESWO_VENDOR_INTERFACE, data, len) == len);
+        result = true;
+        flush = true;
     }
 
     if ((result) && (flush)) {
-        tud_vendor_n_flush(TRACESWO_VENDOR_INTERFACE);
+        (void)tud_vendor_n_write_flush(TRACESWO_VENDOR_INTERFACE);
     }
 
     return result;
+}
+
+static void traceswo_vendor_tx_cb_on_usb_core(void *param)
+{
+    traceswo_vendor_tx_req_t *const req = (traceswo_vendor_tx_req_t *)param;
+    if (req != NULL) {
+        req->result = traceswo_send_to_usb_on_usb_core(req->data, req->len, req->flush, req->allow_drop);
+    }
+}
+
+static bool traceswo_send_to_usb(const uint8_t *data, const size_t len, const bool flush, const bool allow_drop_buffer)
+{
+    if (s_vendor_tx_done == NULL) {
+        return false;
+    }
+
+    s_vendor_tx_req.data = data;
+    s_vendor_tx_req.len = len;
+    s_vendor_tx_req.flush = flush;
+    s_vendor_tx_req.allow_drop = allow_drop_buffer;
+    s_vendor_tx_req.result = false;
+    __dmb();
+
+    if (usb_exec_sync(
+            &s_vendor_tx_sync_ctx, traceswo_vendor_tx_cb_on_usb_core, &s_vendor_tx_req, TRACESWO_USB_SYNC_TIMEOUT_MS)) {
+        return s_vendor_tx_req.result;
+    }
+
+    return false;
 }
 
 static uart_bridge_sink_result_e trace_sink(
@@ -267,36 +406,119 @@ static uart_bridge_sink_result_e trace_sink(
 {
     (void)ctx;
 
+    if (s_decode_mutex != NULL) {
+        (void)xSemaphoreTake(s_decode_mutex, portMAX_DELAY);
+    }
     if (traceswo_decoding) {
-        if (traceswo_decode(data, len, flush, allow_drop)) {
-            return UART_BRIDGE_SINK_OK;
+        bool accepted = traceswo_decode(data, len, flush, allow_drop);
+        if ((!accepted) || ((flush) && (traceswo_decode_has_pending()))) {
+            /* The last TX completion may have raced a failed final write. Arm before retrying.
+             * Once the decoder consumed the frame, only retry its pending output. */
+            s_cdc_tx_stalled = true;
+            __dmb();
+            if (accepted) {
+                (void)traceswo_decode(NULL, 0U, true, allow_drop);
+            } else {
+                accepted = traceswo_decode(data, len, flush, allow_drop);
+            }
         }
-        return UART_BRIDGE_SINK_RETRY;
+        if ((accepted) && ((!flush) || (!traceswo_decode_has_pending()))) {
+            s_cdc_tx_stalled = false;
+        }
+        if (s_decode_mutex != NULL) {
+            (void)xSemaphoreGive(s_decode_mutex);
+        }
+        return accepted ? UART_BRIDGE_SINK_OK : UART_BRIDGE_SINK_STALL;
+    }
+    if (s_decode_mutex != NULL) {
+        (void)xSemaphoreGive(s_decode_mutex);
     }
 
-    if (traceswo_send_to_usb(data, len, flush, allow_drop)) {
+    if ((s_raw_rx_session != s_vendor_session) || (traceswo_send_to_usb(data, len, flush, allow_drop))) {
+        s_usb_tx_stalled = false;
         return UART_BRIDGE_SINK_OK;
     }
+
+    /* Arm the stall flag first, then retry once: if usb_task drained the last packet before
+     * s_usb_tx_stalled became visible, the retry succeeds instead of sleeping on an empty FIFO. */
     s_usb_tx_stalled = true;
+    __dmb();
+    if (traceswo_send_to_usb(data, len, flush, allow_drop)) {
+        s_usb_tx_stalled = false;
+        return UART_BRIDGE_SINK_OK;
+    }
+
     return UART_BRIDGE_SINK_STALL;
 }
 
-static void trace_on_rx_active(uart_bridge_ctx_t *ctx)
+static void traceswo_vendor_clear_on_usb_core(void *param)
+{
+    bool *const ready = (bool *)param;
+    const uint8_t ep = tu_edpt_addr(SWO_ENDPOINT, TUSB_DIR_IN);
+    /* Clearing TinyUSB's FIFO cannot cancel an IN packet already owned by the controller. */
+    *ready = (tud_vendor_n_write_clear(TRACESWO_VENDOR_INTERFACE)) && (usbd_edpt_ready(BOARD_DEVICE_RHPORT_NUM, ep));
+}
+
+static void __not_in_flash_func(trace_on_rx_active)(uart_bridge_ctx_t *ctx)
 {
     (void)ctx;
-    traceswo_update_led();
+
+    /* Called from UART ISR: update SER LED directly via RAM-resident spinlock. */
+    platform_set_serial_activity(PLATFORM_SERIAL_SOURCE_SWO, true);
+}
+
+static void traceswo_flush_pending(void)
+{
+    if (s_decode_mutex != NULL) {
+        (void)xSemaphoreTake(s_decode_mutex, portMAX_DELAY);
+    }
+    if ((traceswo_decoding) && (traceswo_decode_has_pending())) {
+        /* Arm before writing: an IN completion during the call may be the last one. */
+        s_cdc_tx_stalled = true;
+        __dmb();
+        (void)traceswo_decode(NULL, 0U, true, false);
+        if (!traceswo_decode_has_pending()) {
+            s_cdc_tx_stalled = false;
+        }
+    }
+    if (s_decode_mutex != NULL) {
+        (void)xSemaphoreGive(s_decode_mutex);
+    }
 }
 
 static void traceswo_thread(void *params)
 {
     (void)params;
 
+    usb_wait_ready();
+
     uint32_t notification_value = 0;
-    const uint32_t wait_time = TRACESWO_TASK_NOTIFY_WAIT_PERIOD;
 
     while (1) {
-        if (xTaskNotifyWait(0, UINT32_MAX, &notification_value, wait_time) == pdPASS) {
+        /* A cancelled USB dispatch leaves no IN transfer to wake either stalled sink. */
+        const bool stalled = ((s_usb_tx_stalled) || (s_cdc_tx_stalled));
+        const TickType_t wait_ticks =
+            stalled ? PLATFORM_MS_TO_TICKS(TRACESWO_USB_SYNC_TIMEOUT_MS) : TRACESWO_TASK_NOTIFY_WAIT_PERIOD;
+        if (xTaskNotifyWait(0, UINT32_MAX, &notification_value, wait_ticks) != pdPASS) {
+            notification_value = stalled ? USB_CDC_NOTIF_SERIAL_RX_AVAILABLE : 0U;
+        }
+        const uint32_t session = s_vendor_session;
+        const uint32_t reader = target_serial_get_tx_session();
+        if ((session != s_raw_rx_session) || ((traceswo_decoding) && (reader != s_decode_rx_session))) {
+            uart_bridge_rx_discard_backlog(&s_trace_ctx);
+            /* A new capture may have claimed a clean bridge while the old queue was draining. */
+            portENTER_CRITICAL();
+            if (session == s_vendor_session) {
+                s_raw_rx_session = session;
+            }
+            if (reader == target_serial_get_tx_session()) {
+                s_decode_rx_session = reader;
+            }
+            portEXIT_CRITICAL();
+        }
+        if (notification_value != 0U) {
             if (notification_value & USB_CDC_NOTIF_SERIAL_RX_AVAILABLE) {
+                traceswo_flush_pending();
                 if (s_trace_ctx.rx_use_dma == false) {
                     uart_bridge_rx_int_process(&s_trace_ctx);
                 } else {
@@ -311,6 +533,8 @@ static void traceswo_thread(void *params)
                     uart_bridge_rx_int_finish(&s_trace_ctx);
                 } else if (s_trace_ctx.rx_ongoing != false) {
                     uart_bridge_rx_dma_finish_receiving(&s_trace_ctx);
+                    /* No partial slot means no follow-up RX event to flush the final decoded bytes. */
+                    traceswo_flush_pending();
                 }
             }
         }
@@ -323,8 +547,34 @@ static void traceswo_thread(void *params)
  * Public Functions
  **********************************************************************************************************************/
 
+bool traceswo_prepare_raw_capture(void)
+{
+    /* Stop the producer before checking the endpoint. The monitor wrapper can still reject
+     * the request here, before upstream prints its unconditional success message. */
+    swo_deinit(false);
+    bool ready = false;
+    const bool completed = usb_exec_sync(
+        &s_vendor_clear_sync_ctx, traceswo_vendor_clear_on_usb_core, &ready, TRACESWO_USB_SYNC_TIMEOUT_MS);
+    return (completed) && (ready);
+}
+
+bool traceswo_decode_session_is_current(const uint32_t session)
+{
+    return session == s_decode_rx_session;
+}
+
+bool traceswo_uses_cdc(void)
+{
+    return traceswo_decoding;
+}
+
 void swo_init(swo_coding_e swo_mode, uint32_t baudrate, uint32_t itm_stream_bitmask)
 {
+    if (platform_board_is_identified() == false) {
+        gdb_out("SWO not enabled: board not identified (unknown hardware revision straps)\n");
+        return;
+    }
+
     /* TDI/TDO ownership policy: JTAG needs both pins to scan at all, so it wins and SWO refuses
      * rather than reconfiguring TDO underneath a running scan. Against the target-serial UART the
      * refusal is symmetric with "monitor uart_on_tdi_tdo", which already declines while SWO runs;
@@ -345,14 +595,14 @@ void swo_init(swo_coding_e swo_mode, uint32_t baudrate, uint32_t itm_stream_bitm
      * so the deinit runs at task priority. */
     swo_deinit(false);
 
-    /* Bytes of the previous session still queued for the host must not open the new capture. */
-    (void)tud_vendor_n_write_clear(TRACESWO_VENDOR_INTERFACE);
-
     if (baudrate == 0) {
         baudrate = SWO_DEFAULT_BAUD;
     }
 
-    assert(swo_mode == swo_nrz_uart);
+    if (swo_mode != swo_nrz_uart) {
+        gdb_out("SWO not enabled: only UART/NRZ encoding is supported\n");
+        return;
+    }
 
     /* Claim the UART before publishing swo_current_mode: the mode is what other modules test to
      * detect an active SWO session, so it must not be visible while the claim can still fail.
@@ -363,19 +613,46 @@ void swo_init(swo_coding_e swo_mode, uint32_t baudrate, uint32_t itm_stream_bitm
         return;
     }
 
+    if (s_decode_mutex != NULL) {
+        (void)xSemaphoreTake(s_decode_mutex, portMAX_DELAY);
+    }
+    portENTER_CRITICAL();
+    s_decode_rx_session = target_serial_get_tx_session();
+    s_raw_rx_session = s_vendor_session;
     traceswo_decoding = itm_stream_bitmask != 0;
+    portEXIT_CRITICAL();
     traceswo_setmask(itm_stream_bitmask);
     traceswo_decode_reset();
+    s_usb_tx_stalled = false;
+    s_cdc_tx_stalled = false;
+    __dmb();
+    if (s_decode_mutex != NULL) {
+        (void)xSemaphoreGive(s_decode_mutex);
+    }
 
     /* configure_uart re-checks the binding under the bridge mutex; a false return means the
      * claim was undone by a concurrent structural operation. */
-    if (uart_bridge_configure_uart(&s_trace_ctx, baudrate, 8, 1, UART_PARITY_NONE) == false) {
+    if (uart_bridge_configure_uart(&s_trace_ctx, baudrate, 8, 1, UART_PARITY_NONE, false) == false) {
+        if (s_decode_mutex != NULL) {
+            (void)xSemaphoreTake(s_decode_mutex, portMAX_DELAY);
+        }
+        traceswo_decoding = false;
+        traceswo_decode_reset();
+        s_usb_tx_stalled = false;
+        s_cdc_tx_stalled = false;
+        __dmb();
+        if (s_decode_mutex != NULL) {
+            (void)xSemaphoreGive(s_decode_mutex);
+        }
         uart_bridge_release(&s_trace_ctx);
+        traceswo_update_led();
+        target_serial_request_rebind();
         gdb_out("SWO not enabled: lost the SWO UART during setup\n");
         return;
     }
 
     swo_current_mode = swo_mode;
+    __dmb();
 
     gdb_outf("Baudrate: %" PRIu32 " ", swo_get_baudrate());
 }
@@ -386,7 +663,28 @@ void swo_deinit(bool deallocate)
 
     if (swo_current_mode != swo_none) {
         uart_bridge_deinit_uart(&s_trace_ctx);
+        if (s_decode_mutex != NULL) {
+            (void)xSemaphoreTake(s_decode_mutex, portMAX_DELAY);
+        }
+        s_usb_tx_stalled = false;
+        s_cdc_tx_stalled = false;
+        if (traceswo_decoding) {
+            /* Flush any decoded ITM bytes buffered below the 1 KiB threshold before releasing the channel. */
+            (void)traceswo_decode(NULL, 0U, true, true);
+            traceswo_decode_reset();
+            traceswo_decoding = false;
+        }
+        if (s_decode_mutex != NULL) {
+            (void)xSemaphoreGive(s_decode_mutex);
+        }
         uart_bridge_release(&s_trace_ctx);
+
+        /* The SWO task, which normally refreshes the SER LED, gets no further event after this. */
+        traceswo_update_led();
+
+        /* Clear mode before waking target_serial so a pending TDI/TDO rebind sees SWO inactive. */
+        swo_current_mode = swo_none;
+        __dmb();
 
         /* The UART is free again; wake target serial so a UART-on-TDI/TDO setting that was
          * waiting for it rebinds now instead of on the next USB event. */
@@ -411,6 +709,23 @@ void traceswo_task_init(void)
     s_trace_bindings[TRACE_BINDING_IDX_SWO].pins[UART_BRIDGE_BINDING_PIN_TX].gpio =
         PLATFORM_PIN_TO_GPIO(target_pins->tdi);
 
+    s_vendor_clear_done = xSemaphoreCreateBinary();
+    if (s_vendor_clear_done == NULL) {
+        panic("traceswo: vendor clear sem");
+    }
+    s_vendor_clear_sync_ctx.done_sem = s_vendor_clear_done;
+
+    s_vendor_tx_done = xSemaphoreCreateBinary();
+    if (s_vendor_tx_done == NULL) {
+        panic("traceswo: vendor TX sem");
+    }
+    s_vendor_tx_sync_ctx.done_sem = s_vendor_tx_done;
+
+    s_decode_mutex = xSemaphoreCreateMutex();
+    if (s_decode_mutex == NULL) {
+        panic("traceswo: decode mutex");
+    }
+
 #if configUSE_CORE_AFFINITY
     const BaseType_t result = xTaskCreateAffinitySet(traceswo_thread, "target_trace", TRACESWO_TASK_STACK_SIZE, NULL,
         TRACESWO_TASK_PRIORITY, TRACESWO_TASK_CORE_AFFINITY, &traceswo_task);
@@ -426,6 +741,7 @@ void traceswo_task_init(void)
      * scheduler is resumed in \c main.  This guarantees \c s_trace_ctx is fully
      * set up before \c swo_init can reach \c uart_bridge_try_claim from another task. */
     uart_bridge_init(&s_trace_ctx, &s_trace_cfg, traceswo_task);
+    target_serial_set_tx_unblock_cb(traceswo_cdc_tx_unblock_cb);
 }
 
 /**
@@ -440,11 +756,30 @@ void tud_vendor_tx_cb(uint8_t idx, uint32_t sent_bytes)
 {
     (void)sent_bytes;
 
-    if ((idx == TRACESWO_VENDOR_INTERFACE) && (s_usb_tx_stalled) && (s_trace_ctx.rx_use_dma) &&
-        (traceswo_task != NULL)) {
+    if ((idx == TRACESWO_VENDOR_INTERFACE) && (s_usb_tx_stalled)) {
         s_usb_tx_stalled = false;
+        if (traceswo_task != NULL) {
+            xTaskNotify(traceswo_task, USB_CDC_NOTIF_SERIAL_RX_AVAILABLE, eSetBits);
+        }
+    }
+}
+
+void traceswo_usb_umount_cb(void)
+{
+    s_usb_tx_stalled = false;
+    s_cdc_tx_stalled = false;
+    (void)tud_vendor_n_write_clear(TRACESWO_VENDOR_INTERFACE);
+    /* An IN completion for the previous configuration will never arrive after BUS_RESET. */
+    s_vendor_session = s_vendor_session + 1U;
+    if (traceswo_task != NULL) {
         xTaskNotify(traceswo_task, USB_CDC_NOTIF_SERIAL_RX_AVAILABLE, eSetBits);
     }
+}
+
+void traceswo_usb_resume_cb(void)
+{
+    tud_vendor_tx_cb(TRACESWO_VENDOR_INTERFACE, 0U);
+    traceswo_cdc_tx_unblock_cb();
 }
 
 void traceswo_get_rx_errors(struct uart_bridge_rx_errors *errors)

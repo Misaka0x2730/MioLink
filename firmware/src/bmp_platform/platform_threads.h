@@ -38,7 +38,7 @@
 #define TARGET_SERIAL_TASK_CORE_AFFINITY (0x01) /**< FreeRTOS affinity mask pinning USB-UART bridge task to core 0. */
 #define USB_TASK_CORE_AFFINITY           (0x01) /**< FreeRTOS affinity mask pinning the USB task to core 0. */
 
-#define GDB_TASK_STACK_SIZE           (2936) /**< GDB worker task stack size, in stack words. */
+#define GDB_TASK_STACK_SIZE           (3584) /**< GDB worker task stack size, in stack words (14 KiB). */
 #define TRACESWO_TASK_STACK_SIZE      (512)  /**< SWO worker task stack size, in stack words. */
 #define TARGET_SERIAL_TASK_STACK_SIZE (512)  /**< USB-UART bridge task stack size, in stack words. */
 #define USB_TASK_STACK_SIZE           (512)  /**< USB task stack size, in stack words. */

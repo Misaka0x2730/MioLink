@@ -48,13 +48,23 @@
  **********************************************************************************************************************/
 
 /**
- * \brief TPWR / VTref health check period, in application-timer callbacks.
+ * \brief Application timer period in milliseconds; independent of the upstream \c SYSTICKHZ.
+ */
+#define PLATFORM_APP_TIMER_PERIOD_MS (10U)
+
+/**
+ * \brief Application timer callbacks per 100 ms morse step (the role upstream gives \c MORSECNT + 1).
+ */
+#define PLATFORM_MORSE_STEP_CALLBACKS (10U)
+
+/**
+ * \brief Switch fault input check period, in application-timer callbacks.
  *
- * One callback is \c SYSTICKMS rounded up to whole FreeRTOS ticks, so the real period is
- * \c 3 * SYSTICKMS only at tick rates where \c SYSTICKMS is a whole number of ticks.
+ * One callback is \ref PLATFORM_APP_TIMER_PERIOD_MS rounded up to whole FreeRTOS ticks, so the
+ * real period is 30 ms only at tick rates where 10 ms is a whole number of ticks.
  */
 #define TPWR_CHECK_PERIOD_TICKS (3)
-#define TPWR_FAULT_STREAK_LIMIT (5) /**< Consecutive VTref fault observations required to trip TPWR shutdown. */
+#define TPWR_FAULT_STREAK_LIMIT (5) /**< Switch fault score at which to shut down TPWR. */
 
 /**
  * \brief Hardware watchdog timeout, in milliseconds.
@@ -64,17 +74,24 @@
  */
 #define PLATFORM_WATCHDOG_TIMEOUT_MS (2000U)
 
+/**
+ * \brief Application-timer callbacks between \c DFU_DETACH and entering the ROM bootloader (3 x 10 ms = 30 ms).
+ */
+#define PLATFORM_DFU_REBOOT_DELAY_CALLBACKS (3U)
+
 /**********************************************************************************************************************
  * Public Data
  **********************************************************************************************************************/
 
-bool running_status = false; /**< Whether a target is currently being driven by GDB. */
+volatile bool running_status = false; /**< Whether a target is currently being driven by GDB. */
 
 /**********************************************************************************************************************
  * Private Data
  **********************************************************************************************************************/
 
-static size_t morse_tick = 0; /**< Tick counter to time morse status updates. */
+static size_t morse_tick = 0;                                       /**< Tick counter to time morse status updates. */
+static uint32_t s_requested_frequency = PLATFORM_DEFAULT_FREQUENCY; /**< Last frequency requested by caller (Hz). */
+static volatile uint8_t s_dfu_reboot_countdown = 0U; /**< Deferred BOOTSEL entry countdown (app-timer ticks). */
 
 /**
  * \brief USB status morse message; compared by address so only this message is replaced by USB state changes.
@@ -90,14 +107,14 @@ static const char s_morse_tpwr_error[] = "TPWR ERROR";
 
 #if defined(PLATFORM_HAS_POWER_SWITCH)
 /**
- * \brief Sub-tick counter pacing the periodic VTref health check; wraps at \c TPWR_CHECK_PERIOD_TICKS.
+ * \brief Sub-tick counter pacing the switch fault input check; wraps at \c TPWR_CHECK_PERIOD_TICKS.
  */
 static uint8_t tpwr_check_period_ticks = 0;
 
 /**
- * \brief Consecutive VTref fault observations; triggers TPWR shutdown when above \c TPWR_FAULT_STREAK_LIMIT.
+ * \brief Switch fault score, decayed on healthy samples. Trips at \c TPWR_FAULT_STREAK_LIMIT.
  */
-static uint8_t tpwr_consecutive_faults = 0;
+static uint8_t tpwr_fault_score = 0;
 #endif
 
 /**********************************************************************************************************************
@@ -138,13 +155,14 @@ static void usb_config_morse_msg_update(void)
     usb_config_clear_updated();
 
     /* Error patterns (TPWR ERROR, UNKNOWN HARDWARE, TARGET LOST.) are sticky: a USB
-     * re-enumeration only sets or clears the USB status message itself. */
+     * re-enumeration only sets or clears the USB status message itself. Updates go through
+     * morse_replace_if() so core 0 cannot overwrite an error posted concurrently on core 1. */
     if (usb_get_config() != USB_CONFIG_STATE_CONFIGURED) {
-        if ((morse_msg == NULL) || (morse_msg == s_morse_no_usb_host)) {
-            morse(s_morse_no_usb_host, true);
+        if (!morse_replace_if(NULL, s_morse_no_usb_host, true)) {
+            (void)morse_replace_if(s_morse_no_usb_host, s_morse_no_usb_host, true);
         }
-    } else if (morse_msg == s_morse_no_usb_host) {
-        morse(NULL, false);
+    } else {
+        (void)morse_replace_if(s_morse_no_usb_host, NULL, false);
     }
 }
 
@@ -152,9 +170,22 @@ static void timing_application_timer_cb(TimerHandle_t xTimer)
 {
     (void)xTimer;
 
-    watchdog_update();
+    if (platform_is_panic_halted() == false) {
+        watchdog_update();
+    }
 
-    if (morse_tick >= MORSECNT) {
+    bool trigger_dfu = false;
+    portENTER_CRITICAL();
+    if (s_dfu_reboot_countdown > 0U) {
+        s_dfu_reboot_countdown--;
+        trigger_dfu = (s_dfu_reboot_countdown == 0U);
+    }
+    portEXIT_CRITICAL();
+    if (trigger_dfu) {
+        platform_dfu_reboot_now();
+    }
+
+    if (morse_tick >= (PLATFORM_MORSE_STEP_CALLBACKS - 1U)) {
         if (running_status) {
             platform_toggle_idle_state();
         }
@@ -166,30 +197,34 @@ static void timing_application_timer_cb(TimerHandle_t xTimer)
     }
 
 #if defined(PLATFORM_HAS_POWER_SWITCH)
-    /* First check if target power is presently enabled */
+    /* Sample and publish a shutdown together with the GPIO change. No delay in timer-task context. */
+    portENTER_CRITICAL();
+    const bool rail_timed_out = platform_target_rail_timed_out();
     if (platform_target_get_power()) {
         /* Every TPWR_CHECK_PERIOD_TICKS callbacks, check the power fault pin */
         if (++tpwr_check_period_ticks == TPWR_CHECK_PERIOD_TICKS) {
             tpwr_check_period_ticks = 0;
 
-            /* Now compare the reference against the known good range */
             if (platform_target_is_power_ok() == false) {
-                tpwr_consecutive_faults++;
-            } else if (tpwr_consecutive_faults) {
-                tpwr_consecutive_faults--;
+                tpwr_fault_score++;
+            } else if (tpwr_fault_score) {
+                tpwr_fault_score--;
             }
+        }
 
-            /* Something's wrong, and it is not a glitch, so turn tpwr off and set the morse blink pattern */
-            if (tpwr_consecutive_faults >= TPWR_FAULT_STREAK_LIMIT) {
-                tpwr_consecutive_faults = 0;
-
-                platform_target_set_power(false);
-                morse(s_morse_tpwr_error, true);
+        /* Loss of VTref or ADC progress can occur even while /FAULT stays high. */
+        if ((tpwr_fault_score >= TPWR_FAULT_STREAK_LIMIT) || (rail_timed_out)) {
+            tpwr_fault_score = 0;
+            tpwr_check_period_ticks = 0;
+            if (platform_target_set_power(false)) {
+                platform_tpwr_error_set();
             }
         }
     } else {
         tpwr_check_period_ticks = 0;
+        tpwr_fault_score = 0;
     }
+    portEXIT_CRITICAL();
 #endif
 }
 
@@ -203,18 +238,21 @@ static uint32_t platform_get_interface_periph_clk(void)
  **********************************************************************************************************************/
 
 #if defined(PLATFORM_HAS_POWER_SWITCH)
+void platform_tpwr_error_set(void)
+{
+    morse(s_morse_tpwr_error, true);
+}
+
 void platform_tpwr_error_clear(void)
 {
-    if (morse_msg == s_morse_tpwr_error) {
-        morse(NULL, false);
-    }
+    (void)morse_replace_if(s_morse_tpwr_error, NULL, false);
 }
 #endif
 
 void platform_timing_init(void)
 {
-    TimerHandle_t application_timer =
-        xTimerCreate("app_timer", PLATFORM_MS_TO_TICKS(SYSTICKMS), true, NULL, timing_application_timer_cb);
+    TimerHandle_t application_timer = xTimerCreate(
+        "app_timer", PLATFORM_MS_TO_TICKS(PLATFORM_APP_TIMER_PERIOD_MS), true, NULL, timing_application_timer_cb);
     if ((application_timer == NULL) || (xTimerStart(application_timer, 0) != pdPASS)) {
         /* Without this timer there is no morse output and no TPWR fault supervision. */
         panic("platform_timing: application timer");
@@ -231,14 +269,29 @@ void platform_timing_init(void)
  */
 void platform_delay(uint32_t ms)
 {
-    vTaskDelay(PLATFORM_MS_TO_TICKS(ms));
+    if (ms == 0U) {
+        return;
+    }
+
+    /* vTaskDelay(n) ends on the n-th tick interrupt and the first one can come at once; the extra tick keeps the
+     * upstream contract of waiting at least ms (reset pulses, CH32F1 flash settling). Use 64-bit tick chunking
+     * so large values of ms cannot wrap 32-bit TickType_t down to zero or hit portMAX_DELAY (infinite wait). */
+    const uint64_t ticks_64 = ((((uint64_t)ms * (uint64_t)configTICK_RATE_HZ) + 999ULL) / 1000ULL) + 1ULL;
+    const TickType_t max_chunk = (portMAX_DELAY - 1U);
+    uint64_t remaining = ticks_64;
+
+    while (remaining > 0ULL) {
+        const TickType_t chunk = (remaining > (uint64_t)max_chunk) ? max_chunk : (TickType_t)remaining;
+        vTaskDelay(chunk);
+        remaining -= (uint64_t)chunk;
+    }
 }
 
 /**
  * \brief Current free-running millisecond counter value.
  *
  * Derived from the RP2040 timer rather than from a tick-driven counter: the software timer that
- * used to advance it fires on a tick boundary, so at tick rates where SYSTICKMS is not a whole
+ * used to advance it fires on a tick boundary, so at tick rates where its period is not a whole
  * number of ticks the counter gained up to 50%. This reading is 1 ms granular, which the Black
  * Magic \c platform_timeout_* helpers and the RTT retry loop rely on (the TAP watchdog uses
  * \c time_us_32 directly).
@@ -260,11 +313,28 @@ uint32_t platform_time_ms(void)
  */
 void platform_max_frequency_set(uint32_t freq)
 {
+    s_requested_frequency = freq;
     const uint32_t periph_clk = platform_get_interface_periph_clk();
 
     tap_pio_set_sm_freq(TAP_PIO_SWD, TAP_PIO_SM_SWD, freq, periph_clk);
-    tap_pio_set_sm_freq(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, freq, periph_clk);
+    if ((TAP_PIO_JTAG != TAP_PIO_SWD) || (TAP_PIO_SM_JTAG_TDI_TDO_SEQ != TAP_PIO_SM_SWD)) {
+        tap_pio_set_sm_freq(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TDI_TDO_SEQ, freq, periph_clk);
+    }
     tap_pio_set_sm_freq(TAP_PIO_JTAG, TAP_PIO_SM_JTAG_TMS_SEQ, freq, periph_clk);
+}
+
+void platform_max_frequency_restore(void)
+{
+    platform_max_frequency_set(s_requested_frequency);
+}
+
+void platform_timing_schedule_dfu_reboot(void)
+{
+    portENTER_CRITICAL();
+    if (s_dfu_reboot_countdown == 0U) {
+        s_dfu_reboot_countdown = PLATFORM_DFU_REBOOT_DELAY_CALLBACKS;
+    }
+    portEXIT_CRITICAL();
 }
 
 /**
@@ -280,6 +350,17 @@ void platform_max_frequency_set(uint32_t freq)
 uint32_t platform_max_frequency_get(void)
 {
     return tap_pio_get_sm_freq(TAP_PIO_SWD, TAP_PIO_SM_SWD, platform_get_interface_periph_clk());
+}
+
+/**
+ * \brief Check a BMP deadline modulo 2^32 ms, preserving its strict expiry after the final millisecond.
+ *
+ * \param[in] timeout Timer armed for at most INT32_MAX milliseconds.
+ * \return True if the deadline has passed, including when the clock has since wrapped.
+ */
+bool platform_timeout_is_expired(const platform_timeout_s *const timeout)
+{
+    return (int32_t)(platform_time_ms() - timeout->time) > 0;
 }
 
 uint32_t platform_timeout_time_left(const platform_timeout_s *const timeout)

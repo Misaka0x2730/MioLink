@@ -80,6 +80,17 @@ void blackmagic_usb_init(void);
 uint16_t usb_get_config(void);
 
 /**
+ * \brief Whether the USB device is currently enumerated/mounted by the host (even across bus suspend).
+ *
+ * Unlike \ref usb_get_config (which drops to \ref USB_CONFIG_STATE_UNCONFIGURED while the bus is
+ * suspended), this stays \c true across USB Selective Suspend so stateful sessions such as the GDB
+ * CDC do not discard in-flight packets during brief suspend/resume cycles.
+ *
+ * \return \c true while enumerated by a USB host; \c false before enumeration or after unmount.
+ */
+bool usb_is_mounted(void);
+
+/**
  * \brief Whether USB configuration or interface alt-setting changed since last clear.
  *
  * \return \c true if the host updated configuration and the stack should react.

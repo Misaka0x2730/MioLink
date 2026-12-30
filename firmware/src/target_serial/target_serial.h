@@ -38,6 +38,15 @@
 #include <stddef.h>
 
 /**********************************************************************************************************************
+ * Public Types
+ **********************************************************************************************************************/
+
+/**
+ * \brief Callback invoked when CDC 1 TX FIFO space frees up or back-pressure clears on close/unmount.
+ */
+typedef void (*target_serial_tx_unblock_cb_t)(void);
+
+/**********************************************************************************************************************
  * Public Functions Prototypes
  **********************************************************************************************************************/
 
@@ -65,13 +74,15 @@ void target_serial_update_led(void);
 uint32_t target_serial_get_available(void);
 
 /**
- * \brief Read from the target UART bridge into \a data.
+ * \brief Read CDC 1 OUT bytes only if the consumer is still current on the USB task.
  *
  * \param[out] data        Destination buffer.
  * \param[in]  buffer_size Capacity of \a data in bytes.
- * \return Bytes copied; may be less than \a buffer_size.
+ * \param[in]  for_rtt     True for the RTT proxy, false for UART TX.
+ * \param[in]  generation  RTT generation captured before deciding to read, ignored for UART.
+ * \return Bytes copied, zero if the route changed or the read failed.
  */
-uint32_t target_serial_read(uint8_t *data, uint32_t buffer_size);
+uint32_t target_serial_read(uint8_t *data, uint32_t buffer_size, bool for_rtt, uint32_t generation);
 
 /**
  * \brief Enqueue payload to the target-serial CDC IN endpoint.
@@ -87,7 +98,30 @@ uint32_t target_serial_read(uint8_t *data, uint32_t buffer_size);
  * \param[in] allow_drop_buffer Allow dropping when USB TX is stalled (back-pressure policy).
  * \return \c false if the frame could not be accepted.
  */
-bool target_serial_send_to_usb(uint8_t *data, size_t len, bool flush, bool allow_drop_buffer);
+bool target_serial_send_to_usb(const uint8_t *data, size_t len, bool flush, bool allow_drop_buffer);
+
+/**
+ * \brief Capture the current CDC 1 output session before staging decoded ITM bytes.
+ *
+ * \return Generation advanced on port close or USB reset.
+ */
+uint32_t target_serial_get_tx_session(void);
+
+/**
+ * \brief Atomically write up to \a len bytes to the target-serial CDC IN endpoint without drop counting.
+ *
+ * Unlike \ref target_serial_send_to_usb, when \a allow_partial is \c true only as many bytes as fit
+ * into the CDC IN FIFO are written and returned without incrementing the UART-bridge drop counter,
+ * letting callers such as the SWO decoder maintain their own loss accounting without TOCTOU races.
+ *
+ * \param[in] data          Bytes to transmit.
+ * \param[in] len           Requested byte count.
+ * \param[in] flush         Whether to flush the CDC IN endpoint if any bytes are written.
+ * \param[in] allow_partial Accept a partial write when the CDC IN FIFO holds fewer than \a len bytes.
+ * \param[in] session       CDC 1 output generation returned by \ref target_serial_get_tx_session.
+ * \return Number of bytes accepted into the CDC IN FIFO (\a len if disconnected or the session changed).
+ */
+uint32_t target_serial_write_to_usb(const uint8_t *data, size_t len, bool flush, bool allow_partial, uint32_t session);
 
 /**
  * \brief Route target serial to UART on TDI/TDO pins instead of the main UART.
@@ -104,14 +138,12 @@ void target_serial_use_uart_on_tdi_tdo(const bool new_state);
 bool target_serial_uart_on_tdi_tdo_is_used(void);
 
 /**
- * \brief Whether target serial is bound to the TDI/TDO UART right now.
+ * \brief Check the route published by the bridge after UART setup completes.
  *
- * Differs from \ref target_serial_uart_on_tdi_tdo_is_used while JTAG or SWO holds TDI/TDO, or
- * until the serial task has performed the switch. Lock-free snapshot, for status output only.
- *
- * \return \c true when the bridge context currently drives the TDI/TDO UART.
+ * \param[in] on_tdi_tdo Select the alternate pins when true or the dedicated UART when false.
+ * \return True when the selected UART is configured and ready for I/O.
  */
-bool target_serial_uart_on_tdi_tdo_is_active(void);
+bool target_serial_uart_route_is_ready(bool on_tdi_tdo);
 
 /**
  * \brief Snapshot the target-serial UART receive error counters.
@@ -121,10 +153,12 @@ bool target_serial_uart_on_tdi_tdo_is_active(void);
 void target_serial_get_rx_errors(uart_bridge_rx_errors_t *errors);
 
 /**
- * \brief Bytes lost on the way to the target-serial CDC because its IN FIFO was full.
+ * \brief Bytes lost on the target UART RX path to the CDC IN endpoint because its IN FIFO was full.
  *
- * Counts every writer of that CDC (UART bridge, decoded SWO, BMP debug output). Output discarded while the host keeps
- * the port closed is not counted, since nobody is listening then. Lock-free snapshot, for diagnostics.
+ * Counts overflow drops from the target UART RX sink only; decoded SWO tracks its own drops
+ * separately, and BMP stdout / debug writers discard excess bytes without inflating this counter.
+ * Output discarded while the host keeps the port closed is not counted. Lock-free snapshot, for
+ * diagnostics.
  *
  * \return Cumulative byte count since boot.
  */
@@ -138,6 +172,13 @@ uint32_t target_serial_get_usb_dropped(void);
  * Safe from any task on any core.
  */
 void target_serial_request_usb_rx_poll(void);
+
+/**
+ * \brief Clear pending CDC 1 input on the USB task at an RTT restart boundary.
+ *
+ * \return True if the USB task completed the flush.
+ */
+bool target_serial_flush_usb_rx(void);
 
 /**
  * \brief Surrender the TDI/TDO UART so that the JTAG TAP can repurpose the pins.
@@ -161,6 +202,19 @@ void target_serial_tap_acquire_tdi_tdo(void);
 void target_serial_tap_release_tdi_tdo(void);
 
 /**
+ * \brief Temporarily pause UART-on-TDI/TDO without bouncing the bridge onto the main UART.
+ *
+ * Used by short SWD-mode pin operations (e.g. \c tdi_low_reset) that drive \c TDI briefly and
+ * return the pin immediately, avoiding a transient fallback to \c TARGET_SERIAL_UART_MAIN.
+ */
+void target_serial_pause_tdi_tdo(void);
+
+/**
+ * \brief Resume UART-on-TDI/TDO after \ref target_serial_pause_tdi_tdo and wake the serial task.
+ */
+void target_serial_resume_tdi_tdo(void);
+
+/**
  * \brief Whether the JTAG TAP currently holds the TDI/TDO pins.
  *
  * Lets the SWO module refuse to claim the shared UART while JTAG owns those pins, instead of
@@ -177,6 +231,45 @@ bool target_serial_tap_holds_tdi_tdo(void);
  * is only restored on the next USB event.
  */
 void target_serial_request_rebind(void);
+
+/**
+ * \brief Core 0 USB callback: mark that CDC 1 OUT FIFO has unread host bytes.
+ */
+void target_serial_usb_rx_cb(void);
+
+/**
+ * \brief Core 0 USB callback: resume a stalled target-serial DMA RX sink after a CDC 1 IN packet leaves.
+ */
+void target_serial_usb_tx_complete_cb(void);
+
+/**
+ * \brief Core 0 USB callback: handle CDC 1 DTR transitions, clearing stale TX state on close.
+ *
+ * \param[in] dtr New DTR state (\c true when asserted).
+ */
+void target_serial_usb_line_state_cb(bool dtr);
+
+/**
+ * \brief Core 0 USB callback: clear pending CDC 1 OUT hint and TX state when the device is unmounted.
+ */
+void target_serial_usb_umount_cb(void);
+
+/**
+ * \brief Core 0 USB callback: forward a host CDC \c SEND_BREAK request to the target UART.
+ *
+ * \param[in] duration_ms Break duration in ms (\c 0 clears, \c 0xFFFF holds indefinitely, \c 1..0xFFFE timed).
+ */
+void target_serial_usb_send_break_cb(uint16_t duration_ms);
+
+/**
+ * \brief Register a companion callback notified when CDC 1 TX back-pressure clears.
+ *
+ * Allows consumers writing to CDC 1 (e.g. decoded SWO) to return \c UART_BRIDGE_SINK_STALL and
+ * sleep until a CDC 1 IN transfer completes, DTR drops, or USB unmounts.
+ *
+ * \param[in] cb Callback invoked from Core 0 USB callbacks, or \c NULL to unregister.
+ */
+void target_serial_set_tx_unblock_cb(target_serial_tx_unblock_cb_t cb);
 
 /**
  * \brief Start FreeRTOS task(s) and DMA for USB<->UART bridging.

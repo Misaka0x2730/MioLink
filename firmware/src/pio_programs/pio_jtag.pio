@@ -44,10 +44,12 @@ jtag_start:
                                    ; 0 - initial SET is 0, otherwise initial SET pin state is 1
 
 jtag_set_initial:
-    set pins, 0                    ; set initial SET pin state to 0
-    jmp !y jtag_seq_start          ; if Y register value is 0 - then go to the sequence start
+    jmp !y jtag_init_low           ; if Y register value is 0 - drive SET pin low without glitching
+    set pins, 1                    ; otherwise (Y != 0) - drive SET pin high directly
+    jmp jtag_seq_start
 
-    set pins, 1                    ; otherwise (when Y register value is not 0) - set initial SET pin state to 1
+jtag_init_low:
+    set pins, 0                    ; set initial SET pin state to 0
 
 jtag_seq_start:
     out y, 8                       ; load the final clock state from TX FIFO
@@ -60,11 +62,12 @@ jtag_seq_loop:
     jmp !y jtag_seq_end            ; if Y register value is 0 (no final clock) go to the program end
 
     set x, 2                       ; set X register value to 2 to compare with Y register value
-    set pins, 0                    ; set final SET pin value to 0
-    jmp x!=y jtag_seq_final_clock  ; if Y register value is not 2 - then the final SET value is 0 and
-                                   ; go to the final clock
+    jmp x!=y jtag_final_low        ; if Y != 2 - drive final SET pin low without glitching
+    set pins, 1                    ; if Y == 2 - drive final SET pin high directly
+    jmp jtag_seq_final_clock
 
-    set pins, 1                    ; if Y register value is 2 - then set the final SET value to 1
+jtag_final_low:
+    set pins, 0                    ; set final SET pin value to 0
 
 jtag_seq_final_clock:
     out pins, 1 side 0  [3]        ; output last TDI pin state and a falling edge on TCK

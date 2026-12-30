@@ -43,4 +43,39 @@
  */
 bool gdb_serial_get_dtr(void);
 
+/**
+ * \brief Core 0 USB callback: drain incoming GDB CDC bytes into the SPSC ring for Core 1.
+ */
+void gdb_if_usb_rx_cb(void);
+
+/**
+ * \brief Core 0 USB callback: continue draining the outbound GDB SPSC ring after an IN packet completes.
+ */
+void gdb_if_usb_tx_complete_cb(void);
+
+/**
+ * \brief Core 0 USB callback: handle CDC 0 line-state / unmount transitions for the GDB SPSC bridge.
+ *
+ * \param[in] dtr Current DTR state (\c true when asserted).
+ */
+void gdb_if_usb_line_state_cb(bool dtr);
+
+/**
+ * \brief Query from Core 1 whether a CDC 0 DTR-drop disconnect edge is pending acknowledgment.
+ *
+ * \param[out] drop_seq_out Optional destination receiving the current \c s_dtr_drop_seq sequence number.
+ * \return \c true if Core 0 observed at least one unacknowledged disconnect edge; \c false otherwise.
+ */
+bool gdb_if_has_pending_disconnect(uint32_t *drop_seq_out);
+
+/**
+ * \brief Acknowledge from Core 1 that target detach / noack cleanup for \a drop_seq completed.
+ *
+ * Drains stale bytes from the GDB RX SPSC ring, advances the seen-sequence watermark, and unblocks
+ * Core 0 USB RX pumping if no newer disconnect edge arrived concurrently.
+ *
+ * \param[in] drop_seq Sequence token previously obtained from \ref gdb_if_has_pending_disconnect.
+ */
+void gdb_if_ack_disconnect(uint32_t drop_seq);
+
 #endif /* MIOLINK_GDB_IF_EX_H */

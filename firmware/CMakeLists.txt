@@ -4,8 +4,37 @@
 
 cmake_minimum_required(VERSION 3.15)
 
+# The linker script, debug features and default core count are selected at configure time.
+get_property(MIOLINK_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(MIOLINK_MULTI_CONFIG)
+    if(NOT "${CMAKE_BUILD_TYPE}" STREQUAL "" AND "${CMAKE_CONFIGURATION_TYPES}" STREQUAL "")
+        set(CMAKE_CONFIGURATION_TYPES "${CMAKE_BUILD_TYPE}" CACHE STRING "Single MioLink configuration" FORCE)
+    endif()
+    list(LENGTH CMAKE_CONFIGURATION_TYPES MIOLINK_CONFIG_COUNT)
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" MIOLINK_REQUESTED_TYPE)
+    string(TOUPPER "${CMAKE_CONFIGURATION_TYPES}" MIOLINK_CONFIG_TYPE)
+    if((NOT MIOLINK_CONFIG_COUNT EQUAL 1) OR
+        (NOT MIOLINK_REQUESTED_TYPE STREQUAL "" AND NOT MIOLINK_REQUESTED_TYPE STREQUAL MIOLINK_CONFIG_TYPE))
+        message(FATAL_ERROR
+            "MioLink requires one configuration per build directory. Use -DCMAKE_CONFIGURATION_TYPES=Debug "
+            "or -DCMAKE_CONFIGURATION_TYPES=Release and keep CMAKE_BUILD_TYPE consistent if set.")
+    endif()
+    set(CMAKE_BUILD_TYPE "${CMAKE_CONFIGURATION_TYPES}")
+endif()
+
+# Default single-config builds to Release when CMAKE_BUILD_TYPE is omitted so unoptimized (-O0) code
+# is never linked against the RAM-resident release linker script.
+if("${CMAKE_BUILD_TYPE}" STREQUAL "")
+    set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type (Debug, Release, RelWithDebInfo, MinSizeRel)" FORCE)
+    message(STATUS "CMAKE_BUILD_TYPE not specified; defaulting to Release.")
+endif()
+
 # Save build type in uppercase for easier comparison
 string(TOUPPER "${CMAKE_BUILD_TYPE}" BUILD_TYPE)
+if(NOT BUILD_TYPE MATCHES "^(DEBUG|RELEASE|RELWITHDEBINFO|MINSIZEREL)$")
+    message(FATAL_ERROR
+        "Unsupported MioLink build type '${CMAKE_BUILD_TYPE}'. Use Debug, Release, RelWithDebInfo or MinSizeRel.")
+endif()
 
 # Use Pico SDK board selection; our board headers in boards/ are searched first (SDK appends its path).
 set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards)
@@ -51,6 +80,10 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/config)
 # Include boards header
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/boards)
 
+# TinyUSB RP2040 BSP sets CFG_TUSB_DEBUG=1 in Debug unless LOG is defined; TinyUSB's
+# tu_printf() calls newlib printf() on core 0 / USB ISR, violating configUSE_NEWLIB_REENTRANT=0.
+set(LOG 0)
+
 # Import the remaining vendored libraries (FreeRTOS, TinyUSB, Black Magic, SEGGER).
 # Must run before pico_sdk_init(): the SDK creates the tinyusb_common_base target
 # during pico_sdk_init() and freezes PICO_TINYUSB_PATH and CFG_TUSB_OS at that
@@ -59,8 +92,31 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/boards)
 # fall back to its bundled lib/tinyusb and OPT_OS_PICO (non-blocking OSAL).
 include(${CMAKE_CURRENT_LIST_DIR}/external/external.cmake)
 
+# Filter RTT descriptors before BMP can consume an unconnected up channel, and commit down-channel
+# batches synchronously when BMP finishes writing WrOff. Limit both adapters to rtt.c.
+set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/blackmagic/src/rtt.c"
+    APPEND PROPERTY COMPILE_DEFINITIONS target_mem32_read=miolink_rtt_read target_mem32_write=miolink_rtt_write)
+
+# Keep BMP's timeout setter. Select the wrap-safe predicate in platform_timing.c even with LTO.
+set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/external/blackmagic/src/timing.c"
+    APPEND PROPERTY COMPILE_DEFINITIONS platform_timeout_is_expired=bmp_legacy_timeout_is_expired)
+
+# Select the MIT-licensed driver before the SDK defines its CYW43 targets.
+if(PICO_CYW43_SUPPORTED AND MIOLINK_ENABLE_CYW43_LED)
+    set(PICO_CYW43_DRIVER_PATH "${CMAKE_CURRENT_LIST_DIR}/external/cyw43-driver")
+    if(NOT EXISTS "${PICO_CYW43_DRIVER_PATH}/src/cyw43.h")
+        message(FATAL_ERROR
+            "Missing CYW43 driver. Run 'git submodule update --init firmware/external/cyw43-driver' "
+            "from the repository root or configure with -DMIOLINK_ENABLE_CYW43_LED=OFF.")
+    endif()
+endif()
+
 # Initialize Pico SDK (must be after project)
 pico_sdk_init()
+
+if(PICO_PLATFORM STREQUAL "rp2350-riscv")
+    message(FATAL_ERROR "MioLink does not support PICO_PLATFORM=rp2350-riscv (ARM Cortex-M only)")
+endif()
 
 # ============================================================================
 # Create main executable target and configure common executable parameters
@@ -105,9 +161,13 @@ configure_file(
         ${CMAKE_CURRENT_LIST_DIR}/headers_template/platform_ident_extra_info.h.in
         ${CMAKE_CURRENT_BINARY_DIR}/platform_ident_extra_info.h)
 
-# Create version header from git tag. -C rather than --git-dir: --dirty has to look at the work tree.
-execute_process(COMMAND ${GIT_EXECUTABLE} -C ${CMAKE_CURRENT_LIST_DIR} describe --tags --always --dirty
-        OUTPUT_VARIABLE GIT_MIOLINK_REPO_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+# Create version header from git tag (see cmake/git_describe.cmake for the tag selection rule).
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/git_describe.cmake)
+miolink_git_describe("${GIT_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}" GIT_MIOLINK_REPO_VERSION GIT_DESCRIBE_RESULT)
+if(GIT_MIOLINK_REPO_VERSION STREQUAL "")
+    # Not a git work tree (copied or exported sources): never ship an empty version string.
+    set(GIT_MIOLINK_REPO_VERSION "unknown")
+endif()
 configure_file(${CMAKE_CURRENT_LIST_DIR}/headers_template/git_version.h.in ${CMAKE_CURRENT_BINARY_DIR}/git_version.h)
 
 # Keep the header current between configures, so the version follows commits and local edits without a CMake re-run.
@@ -218,13 +278,32 @@ target_link_libraries(MioLink PRIVATE
 if(PICO_CYW43_SUPPORTED)
     target_compile_definitions(MioLink PRIVATE
         PICO_CYW43_SUPPORTED=1
-        CYW43_LWIP=0
-        CYW43_TASK_PRIORITY=1
-        CYW43_TASK_STACK_SIZE=384
     )
 
-    target_link_libraries(MioLink PRIVATE
-        pico_cyw43_arch_sys_freertos
+    if(MIOLINK_ENABLE_CYW43_LED)
+        target_compile_definitions(MioLink PRIVATE
+            MIOLINK_CYW43_DRIVER=1
+            CYW43_LWIP=0
+            CYW43_USE_STATS=0
+            # Silence CYW43 driver stdio logging: async_context_task runs on core 0 while
+            # configUSE_NEWLIB_REENTRANT=0 confines newlib stdio to core 1, and cyw43 printf/puts
+            # calls otherwise pull ~19 KiB of newlib vfprintf/dtoa into RP2040 .data RAM.
+            PICO_CYW43_LOGGING_ENABLED=0
+            CYW43_TASK_PRIORITY=1
+            CYW43_TASK_STACK_SIZE=384
+        )
+
+        target_link_libraries(MioLink PRIVATE
+            pico_cyw43_arch_sys_freertos
+        )
+    else()
+        target_compile_definitions(MioLink PRIVATE
+            MIOLINK_CYW43_DRIVER=0
+        )
+    endif()
+else()
+    target_compile_definitions(MioLink PRIVATE
+        MIOLINK_CYW43_DRIVER=0
     )
 endif()
 
@@ -284,8 +363,11 @@ endif()
 # Configure link options
 # ============================================================================
 
-# Print memory usage after linking
-target_link_options(MioLink PRIVATE -Xlinker --print-memory-usage)
+# Print memory usage after linking and wrap upstream command_process for runtime board command guards
+target_link_options(MioLink PRIVATE
+    -Xlinker --print-memory-usage
+    -Wl,--wrap=command_process
+)
 
 # Add MioLink output
 pico_add_extra_outputs(MioLink)

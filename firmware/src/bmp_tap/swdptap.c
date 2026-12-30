@@ -33,17 +33,25 @@
 
 #include "platform.h"
 #include "platform_swdtap.h"
+#include "platform_timing.h"
 #include "target_serial.h"
 
 #include "tap_pio.h"
+#include "adiv5_write_pacing.h"
 #include "swd.h"
 #include "maths_utils.h"
 #include "gdb_packet.h"
 
+#if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK
 #include "pio_swd_miolink_rev_a.pio.h"
 #include "pio_swd_miolink_rev_b.pio.h"
+#endif
+#if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK_PICO
 #include "pio_swd_miolink_pico.pio.h"
+#endif
+#if PLATFORM_AUTO_DETECT || PLATFORM_PICO_BOARD || PLATFORM_PICO_W_BOARD
 #include "pio_swd_pico.pio.h"
+#endif
 
 /**********************************************************************************************************************
  * Private Definitions
@@ -69,6 +77,9 @@
 #define SWD_PARITY_BITS          (1U)  /**< Parity bit count appended after the SWD data phase. */
 #define SWD_DATA_AND_PARITY_BITS (SWD_DATA_BITS + SWD_PARITY_BITS) /**< Data + parity tick count. */
 #define SWD_IDLE_DATA            (0U) /**< TMS pattern driven during idle cycles (line held low). */
+
+_Static_assert((SWD_REQUEST_BITS % TAP_PIO_MAX_TICKS_PER_TRANSFER) != 0U,
+    "Chained swd_seq_out in ADIv5 request requires non-multiple-of-32 bit count");
 
 /**
  * \brief TX FIFO words queued after the ADIv5 ACK check for a read transaction.
@@ -164,6 +175,7 @@ typedef enum swdio_status_e {
  * Private Data
  **********************************************************************************************************************/
 
+#if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK
 /**
  * \brief SWD PIO programs for MioLink rev A.
  */
@@ -189,7 +201,9 @@ static const swd_board_program_t miolink_rev_b_programs = {
     .swd_adiv5_check_ack = &miolink_rev_b_swd_adiv5_check_ack_program,
     .swd_turnaround_float_to_drive = &miolink_rev_b_swd_turnaround_float_to_drive_program,
 };
+#endif
 
+#if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK_PICO
 /**
  * \brief SWD PIO programs for MioLink_Pico.
  */
@@ -202,7 +216,9 @@ static const swd_board_program_t miolink_pico_programs = {
     .swd_adiv5_check_ack = &miolink_pico_swd_adiv5_check_ack_program,
     .swd_turnaround_float_to_drive = &miolink_pico_swd_turnaround_float_to_drive_program,
 };
+#endif
 
+#if PLATFORM_AUTO_DETECT || PLATFORM_PICO_BOARD || PLATFORM_PICO_W_BOARD
 /**
  * \brief SWD PIO programs for Raspberry Pi Pico / Pico W.
  */
@@ -215,6 +231,7 @@ static const swd_board_program_t pico_programs = {
     .swd_adiv5_check_ack = &pico_swd_adiv5_check_ack_program,
     .swd_turnaround_float_to_drive = &pico_swd_turnaround_float_to_drive_program,
 };
+#endif
 
 static swdio_status_t tms_dir = SWDIO_STATUS_FLOAT; /**< Cached SWDIO driver state to elide redundant turnarounds. */
 
@@ -225,12 +242,6 @@ static swdio_status_t tms_dir = SWDIO_STATUS_FLOAT; /**< Cached SWDIO driver sta
  * map, no PIO program) answers "no response" instead of dereferencing a \c NULL program table.
  */
 static bool s_swd_ready = false;
-
-/**********************************************************************************************************************
- * Public Data
- **********************************************************************************************************************/
-
-swd_proc_s swd_proc = {0}; /**< Black Magic SWD procedure vtable, populated by \c swdptap_init. */
 
 /**********************************************************************************************************************
  * Private Functions Prototypes
@@ -326,6 +337,23 @@ static void swdptap_seq_out_parity(uint32_t tms_states, size_t clock_cycles);
 static uint8_t swdtap_adiv5_prepare_pio_seq(uint32_t *buffer, uint8_t request, uint32_t data, bool rnw, bool check_ack);
 
 /**********************************************************************************************************************
+ * Public Data
+ **********************************************************************************************************************/
+
+/**
+ * \brief Black Magic SWD procedure vtable, pre-populated with safe guarded handlers from boot.
+ *
+ * Pre-populating prevents a HardFault when upstream BMDA \c remote.c dispatches \c !SI..#,
+ * \c !Si..#, \c !So..#, or \c !SO..# before the first \ref swdptap_init call.
+ */
+swd_proc_s swd_proc = {
+    .seq_in = swdptap_seq_in,
+    .seq_in_parity = swdptap_seq_in_parity,
+    .seq_out = swdptap_seq_out,
+    .seq_out_parity = swdptap_seq_out_parity,
+};
+
+/**********************************************************************************************************************
  * Private Functions
  **********************************************************************************************************************/
 
@@ -341,6 +369,7 @@ static const swd_board_program_t *swdtap_get_board_programs(void)
     assert(device_type != PLATFORM_DEVICE_TYPE_NOT_SET);
 
     switch (device_type) {
+#if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK
     case PLATFORM_DEVICE_TYPE_MIOLINK: {
         const int platform_hw_version = platform_hwversion();
         if (platform_hw_version == PLATFORM_MIOLINK_REV_A) {
@@ -352,15 +381,24 @@ static const swd_board_program_t *swdtap_get_board_programs(void)
         }
         break;
     }
+#endif
 
+#if PLATFORM_AUTO_DETECT || PLATFORM_BOARD_MIOLINK_PICO
     case PLATFORM_DEVICE_TYPE_MIOLINK_PICO:
-        p_board_program = &miolink_pico_programs;
+        if (platform_hwversion() == PLATFORM_MIOLINK_REV_A) {
+            p_board_program = &miolink_pico_programs;
+        } else {
+            assert(false);
+        }
         break;
+#endif
 
+#if PLATFORM_AUTO_DETECT || PLATFORM_PICO_BOARD || PLATFORM_PICO_W_BOARD
     case PLATFORM_DEVICE_TYPE_PICO:
     case PLATFORM_DEVICE_TYPE_PICO_W:
         p_board_program = &pico_programs;
         break;
+#endif
 
     default:
         assert(false);
@@ -428,13 +466,13 @@ static uint8_t swdtap_prepare_pio_seq(
             buffer[pos++] = (uint32_t)(p_board_programs->swd_turnaround_float_to_drive->origin);
             tms_dir = SWDIO_STATUS_DRIVE;
         } else {
-            const bool parity_value = (calculate_odd_parity(data) != 0);
-
             if (clock_cycles < TAP_PIO_MAX_TICKS_PER_TRANSFER) {
-                uint32_t data_value = data;
-                data_value |= (parity_value ? (1UL << clock_cycles) : 0);
-                buffer[pos++] = data_value;
+                const uint32_t mask = (1UL << clock_cycles) - 1U;
+                const uint32_t masked_data = data & mask;
+                const bool parity_value = (calculate_odd_parity(masked_data) != 0);
+                buffer[pos++] = masked_data | (parity_value ? (1UL << clock_cycles) : 0UL);
             } else {
+                const bool parity_value = (calculate_odd_parity(data) != 0);
                 buffer[pos++] = data;
                 buffer[pos++] = parity_value ? (1UL << 0) : 0UL;
             }
@@ -466,9 +504,13 @@ static uint32_t swdptap_seq_in(const size_t clock_cycles)
     }
 
     const uint32_t value = (raw_value >> (TAP_PIO_MAX_TICKS_PER_TRANSFER - clock_cycles));
-    tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+    const bool stall_ok = tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
 
     pio_sm_clear_fifos(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+
+    if (!stall_ok) {
+        return 0;
+    }
 
     return value;
 }
@@ -514,9 +556,14 @@ static bool swdptap_seq_in_parity(uint32_t *ret, const size_t clock_cycles)
         value = packed & ((1UL << clock_cycles) - 1U);
     }
 
-    tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+    const bool stall_ok = tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
 
     pio_sm_clear_fifos(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+
+    if (!stall_ok) {
+        *ret = 0;
+        return false;
+    }
 
     const bool parity = (calculate_odd_parity(value) != 0);
     *ret = value;
@@ -613,20 +660,43 @@ static uint8_t swdtap_adiv5_prepare_pio_seq(
  */
 void swdptap_init(void)
 {
-    /* Snapshot the in-use interface frequency before pio_sm_init reprograms the SM's clkdiv
-     * register from the default config (which would otherwise reset the divider to 1.0).
-     * The captured value is reapplied after the SM is back up. */
-    const uint32_t saved_freq = platform_max_frequency_get();
+    adiv5_write_pacing_reset();
+
+    const platform_target_pins_t *target_pins = platform_get_target_pins();
+    assert(target_pins != NULL);
+
+    /* Without an identified board every pin is PIN_NOT_CONNECTED; check before touching TDI/TDO
+     * or PIO machines. Not gdb_out: BMDA's "!SS#" calls here too, while GDB's "monitor swdp_scan"
+     * already reports the refusal in adiv5_swd_scan_targetid. */
+    if (platform_board_is_identified() == false) {
+        s_swd_ready = false;
+        swd_proc.seq_in = swdptap_seq_in;
+        swd_proc.seq_in_parity = swdptap_seq_in_parity;
+        swd_proc.seq_out = swdptap_seq_out;
+        swd_proc.seq_out_parity = swdptap_seq_out_parity;
+        DEBUG_WARN("Board not identified (unknown hardware revision straps): SWD is unavailable\n");
+        return;
+    }
+
+    /* Release JTAG's PIO ownership of TDI/TDO before waking target_serial so TDI is not left
+     * actively driven low by PIO0 when UART-on-TDI/TDO is disabled. Keep weak pull-ups enabled so
+     * the 74LVC2T45DC input on MioLink/MioLink_Pico never floats next to TCK and holds idle HIGH. */
+    if (tap_pio_get_transport() == TAP_PIO_TRANSPORT_JTAG) {
+        if (target_pins->tdi != PIN_NOT_CONNECTED) {
+            gpio_init(target_pins->tdi);
+            gpio_set_pulls(target_pins->tdi, true, false);
+        }
+        if (target_pins->tdo != PIN_NOT_CONNECTED) {
+            gpio_init(target_pins->tdo);
+            gpio_set_pulls(target_pins->tdo, true, false);
+        }
+    }
 
     /* SWD does not use TDI/TDO; release the JTAG-side lockout so the target-serial bridge
      * can rebind TDI/TDO as a UART if the user has previously enabled UART-on-TDI/TDO. */
     target_serial_tap_release_tdi_tdo();
 
     tap_pio_disable_all_machines(TAP_PIO_SWD);
-    tap_pio_disable_all_machines(TAP_PIO_JTAG);
-
-    const platform_target_pins_t *target_pins = platform_get_target_pins();
-    assert(target_pins != NULL);
 
     /* The vtable always points at real functions; they bail out while s_swd_ready is false, so
      * upstream code that calls through swd_proc after a refused init cannot hit a NULL pointer. */
@@ -636,39 +706,32 @@ void swdptap_init(void)
     swd_proc.seq_out = swdptap_seq_out;
     swd_proc.seq_out_parity = swdptap_seq_out_parity;
 
-    /* Without an identified board every pin is PIN_NOT_CONNECTED; passing 0xFF to gpio_init would
-     * shift past the end of the GPIO registers. */
-    if (platform_board_is_identified() == false) {
-        gdb_out("Board not identified (unknown hardware revision straps): SWD is unavailable\n");
-        return;
-    }
+    /* Replace the default power-on pad pull-down with an internal pull-up on TMS so both
+     * direct-wired SWDIO and the 74LVC2T45DC MCU-side input stay HIGH when TMS floats. */
+    gpio_disable_pulls(target_pins->tck);
+    gpio_set_slew_rate(target_pins->tck, GPIO_SLEW_RATE_FAST);
+    gpio_set_pulls(target_pins->tms, true, false);
+    gpio_set_slew_rate(target_pins->tms, GPIO_SLEW_RATE_FAST);
+
+    swdptap_set_pin_baseline(target_pins);
 
     if (target_pins->tms_dir != PIN_NOT_CONNECTED) {
-        gpio_init(target_pins->tms_dir);
+        gpio_disable_pulls(target_pins->tms_dir);
+        gpio_set_slew_rate(target_pins->tms_dir, GPIO_SLEW_RATE_FAST);
         pio_gpio_init(TAP_PIO_SWD, target_pins->tms_dir);
     }
 
-    gpio_init(target_pins->tck);
-    gpio_set_slew_rate(target_pins->tck, GPIO_SLEW_RATE_FAST);
-    gpio_init(target_pins->tms);
-    gpio_set_slew_rate(target_pins->tms, GPIO_SLEW_RATE_FAST);
-
     pio_gpio_init(TAP_PIO_SWD, target_pins->tck);
     pio_gpio_init(TAP_PIO_SWD, target_pins->tms);
-
-    swdptap_set_pin_baseline(target_pins);
 
     pio_sm_config swd_program_config = pio_get_default_sm_config();
 
     const swd_board_program_t *p_board_programs = swdtap_get_board_programs();
     assert(p_board_programs != NULL);
 
-    /* Boards without a level shifter (no TMS_DIR pin) need an internal pull-up on TMS to
-     * keep SWDIO defined when the line is left floating between transactions. */
-    if (target_pins->tms_dir == PIN_NOT_CONNECTED) {
-        gpio_set_pulls(target_pins->tms, true, false);
+    if (target_pins->tdo != PIN_NOT_CONNECTED) {
+        tap_pio_enable_input_sync(TAP_PIO_SWD, target_pins->tdo);
     }
-
     tap_pio_disable_input_sync(TAP_PIO_SWD, target_pins->tms);
 
     pio_clear_instruction_memory(TAP_PIO_SWD);
@@ -701,9 +764,9 @@ void swdptap_init(void)
     tap_pio_set_recover_hook(TAP_PIO_SWD, TAP_PIO_SM_SWD, swdptap_recover_hook);
 
     pio_sm_init(TAP_PIO_SWD, TAP_PIO_SM_SWD, p_board_programs->swd_start_prog->origin, &swd_program_config);
+    /* Reapply the exact requested frequency after pio_sm_init() resets CLKDIV to 1.0. */
+    platform_max_frequency_restore();
     pio_sm_set_enabled(TAP_PIO_SWD, TAP_PIO_SM_SWD, true);
-
-    platform_max_frequency_set(saved_freq);
 
     tms_dir = SWDIO_STATUS_FLOAT;
     s_swd_ready = true;
@@ -779,7 +842,9 @@ uint8_t swdtap_adiv5_write_no_check(const uint8_t request, const uint32_t data)
     }
 
     const uint8_t ack = SWD_ACK_FROM_FIFO_WORD(ack_word);
-    tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+    if (tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD) == false) {
+        return SWDP_ACK_NO_RESPONSE;
+    }
 
     pio_sm_clear_fifos(TAP_PIO_SWD, TAP_PIO_SM_SWD);
 
@@ -812,9 +877,18 @@ uint8_t swdtap_adiv5_read_no_check(const uint8_t request, uint32_t *data)
     }
 
     const uint8_t ack = SWD_ACK_FROM_FIFO_WORD(ack_word);
-    tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+    if (tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD) == false) {
+        *data = 0U;
+        return SWDP_ACK_NO_RESPONSE;
+    }
 
     pio_sm_clear_fifos(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+
+    const bool parity_ok = ((parity_word != 0U) == (calculate_odd_parity(*data) != 0U));
+    if ((ack == SWDP_ACK_OK) && (!parity_ok)) {
+        *data = 0U;
+        return SWDP_ACK_NO_RESPONSE;
+    }
 
     return ack;
 }
@@ -838,7 +912,9 @@ uint8_t swdtap_adiv5_write_check(const uint8_t request, const uint32_t data)
     }
 
     const uint8_t ack = SWD_ACK_FROM_FIFO_WORD(ack_word);
-    tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+    if (tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD) == false) {
+        return SWDP_ACK_NO_RESPONSE;
+    }
 
     pio_sm_clear_fifos(TAP_PIO_SWD, TAP_PIO_SM_SWD);
 
@@ -886,7 +962,13 @@ uint8_t swdtap_adiv5_read_check(const uint8_t request, uint32_t *data, bool *par
         }
     }
 
-    tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD);
+    if (tap_pio_wait_for_tx_stall(TAP_PIO_SWD, TAP_PIO_SM_SWD) == false) {
+        *data = 0U;
+        if (parity != NULL) {
+            *parity = false;
+        }
+        return SWDP_ACK_NO_RESPONSE;
+    }
 
     pio_sm_clear_fifos(TAP_PIO_SWD, TAP_PIO_SM_SWD);
 

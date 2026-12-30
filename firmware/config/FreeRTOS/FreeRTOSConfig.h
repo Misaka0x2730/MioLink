@@ -75,6 +75,8 @@
 #define configQUEUE_REGISTRY_SIZE               8
 #define configUSE_QUEUE_SETS                    0
 #define configUSE_TIME_SLICING                  1
+/* Invariant: stateful newlib APIs (stdio/errno/strtok/malloc-heavy Black Magic code) are confined to
+ * the single GDB task on core 1. Enable configUSE_NEWLIB_REENTRANT if another task ever uses them. */
 #define configUSE_NEWLIB_REENTRANT              0
 #define configENABLE_BACKWARD_COMPATIBILITY     1
 #define configNUM_THREAD_LOCAL_STORAGE_POINTERS 0
@@ -86,7 +88,11 @@
 /* Memory allocation related definitions. */
 #define configSUPPORT_STATIC_ALLOCATION  0
 #define configSUPPORT_DYNAMIC_ALLOCATION 1
-#define configTOTAL_HEAP_SIZE            (27 * 1024)
+#if defined(PICO_RP2350)
+#define configTOTAL_HEAP_SIZE (32 * 1024)
+#else
+#define configTOTAL_HEAP_SIZE (30 * 1024)
+#endif
 #define configAPPLICATION_ALLOCATED_HEAP 0
 
 #define configMAX_TASK_NAME_LEN 32
@@ -123,18 +129,15 @@
 #error "RP2040 and RP2350 each have only 2 cores"
 #endif
 
+/* RP2040/RP2350 Pico SDK interop: required in both single-core and SMP builds so pico_sync
+ * mutexes (including PICO_USE_MALLOC_MUTEX) and sleep_ms() yield to FreeRTOS instead of spinning. */
+#define configSUPPORT_PICO_SYNC_INTEROP (1)
+#define configSUPPORT_PICO_TIME_INTEROP (1)
+
 #if (configNUMBER_OF_CORES > 1)
-/* RP2040/RP2350 specific */
-#define configSUPPORT_PICO_SYNC_INTEROP 1
-#define configSUPPORT_PICO_TIME_INTEROP 1
-
-#define configUSE_CORE_AFFINITY 1
+#define configUSE_CORE_AFFINITY (1)
 #else
-/* RP2040/RP2350 specific */
-#define configSUPPORT_PICO_SYNC_INTEROP 0
-#define configSUPPORT_PICO_TIME_INTEROP 0
-
-#define configUSE_CORE_AFFINITY 0
+#define configUSE_CORE_AFFINITY (0)
 #endif
 
 /* Kernel invariant checks must survive Release: assert() compiles out under NDEBUG, and a task
@@ -142,17 +145,14 @@
  * on RP2040, so the Release form is a bare trap (a few bytes per site) rather than panic(); the
  * HardFault it raises reaches miolink_panic through isr_hardfault, which reboots the probe. */
 #if !defined(__ASSEMBLER__)
-#if defined(NDEBUG)
+/* Both Debug and Release trap into isr_hardfault() -> miolink_panic() rather than calling
+ * newlib assert()/printf()/_write(), which takes FreeRTOS mutexes and violates Core 1 stdio affinity. */
 #define configASSERT(x)         \
     do {                        \
         if (!(x)) {             \
             __builtin_trap();   \
         }                       \
     } while (0)
-#else
-#include <assert.h>
-#define configASSERT(x) assert(x)
-#endif
 #endif
 
 /* Set the following definitions to 1 to include the API function, or zero

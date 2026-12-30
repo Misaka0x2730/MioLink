@@ -28,8 +28,6 @@
 
 #include "platform_pico_board_config.h"
 
-#include <stdbool.h>
-
 /**********************************************************************************************************************
  * Public Definitions
  **********************************************************************************************************************/
@@ -92,6 +90,8 @@
 #elif PLATFORM_PICO_W_BOARD
 #include "pico_w_pinout.h"
 #endif
+
+#include <stdbool.h>
 
 #define PLATFORM_IDENT "(Unknown MioLink) " /**< Default USB string fragment before \c platform_make_board_ident() */
 

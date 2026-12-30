@@ -122,9 +122,14 @@ static inline void uart_ex_set_dma_req_enabled(uart_inst_t *uart, const bool rx,
  */
 static inline void uart_ex_set_rx_and_timeout_irq_enabled(uart_inst_t *uart, const bool rx, const bool rx_timeout)
 {
-    hw_write_masked(&uart_get_hw(uart)->imsc,
-        (bool_to_bit(rx) << UART_UARTIMSC_RXIM_LSB) | (bool_to_bit(rx_timeout) << UART_UARTIMSC_RTIM_LSB),
-        UART_UARTIMSC_RXIM_BITS | UART_UARTIMSC_RTIM_BITS);
+    const uint32_t set_mask = (rx ? UART_UARTIMSC_RXIM_BITS : 0U) | (rx_timeout ? UART_UARTIMSC_RTIM_BITS : 0U);
+    const uint32_t clr_mask = (rx ? 0U : UART_UARTIMSC_RXIM_BITS) | (rx_timeout ? 0U : UART_UARTIMSC_RTIM_BITS);
+    if (set_mask != 0U) {
+        hw_set_bits(&uart_get_hw(uart)->imsc, set_mask);
+    }
+    if (clr_mask != 0U) {
+        hw_clear_bits(&uart_get_hw(uart)->imsc, clr_mask);
+    }
 }
 
 /**
@@ -135,8 +140,11 @@ static inline void uart_ex_set_rx_and_timeout_irq_enabled(uart_inst_t *uart, con
  */
 static inline void uart_ex_set_rx_irq_enabled(uart_inst_t *uart, const bool enabled)
 {
-    hw_write_masked(
-        &uart_get_hw(uart)->imsc, (bool_to_bit(enabled) << UART_UARTIMSC_RXIM_LSB), UART_UARTIMSC_RXIM_BITS);
+    if (enabled) {
+        hw_set_bits(&uart_get_hw(uart)->imsc, UART_UARTIMSC_RXIM_BITS);
+    } else {
+        hw_clear_bits(&uart_get_hw(uart)->imsc, UART_UARTIMSC_RXIM_BITS);
+    }
 }
 
 /**
@@ -146,7 +154,7 @@ static inline void uart_ex_set_rx_irq_enabled(uart_inst_t *uart, const bool enab
  */
 static inline void uart_ex_clear_rx_irq_flag(uart_inst_t *uart)
 {
-    hw_set_bits(&uart_get_hw(uart)->icr, UART_UARTICR_RXIC_BITS);
+    uart_get_hw(uart)->icr = UART_UARTICR_RXIC_BITS;
 }
 
 /**
@@ -156,7 +164,7 @@ static inline void uart_ex_clear_rx_irq_flag(uart_inst_t *uart)
  */
 static inline void uart_ex_clear_rx_timeout_irq_flag(uart_inst_t *uart)
 {
-    hw_set_bits(&uart_get_hw(uart)->icr, UART_UARTICR_RTIC_BITS);
+    uart_get_hw(uart)->icr = UART_UARTICR_RTIC_BITS;
 }
 
 /**
@@ -166,7 +174,7 @@ static inline void uart_ex_clear_rx_timeout_irq_flag(uart_inst_t *uart)
  */
 static inline void uart_ex_clear_rx_and_rx_timeout_irq_flags(uart_inst_t *uart)
 {
-    hw_set_bits(&uart_get_hw(uart)->icr, UART_UARTICR_RXIC_BITS | UART_UARTICR_RTIC_BITS);
+    uart_get_hw(uart)->icr = (UART_UARTICR_RXIC_BITS | UART_UARTICR_RTIC_BITS);
 }
 
 /**
@@ -177,8 +185,11 @@ static inline void uart_ex_clear_rx_and_rx_timeout_irq_flags(uart_inst_t *uart)
  */
 static inline void uart_ex_set_rx_timeout_irq_enabled(uart_inst_t *uart, const bool enabled)
 {
-    hw_write_masked(
-        &uart_get_hw(uart)->imsc, (bool_to_bit(enabled) << UART_UARTIMSC_RTIM_LSB), UART_UARTIMSC_RTIM_BITS);
+    if (enabled) {
+        hw_set_bits(&uart_get_hw(uart)->imsc, UART_UARTIMSC_RTIM_BITS);
+    } else {
+        hw_clear_bits(&uart_get_hw(uart)->imsc, UART_UARTIMSC_RTIM_BITS);
+    }
 }
 
 /**
@@ -237,8 +248,11 @@ static inline uint32_t uart_ex_read_raw(uart_inst_t *uart)
  */
 static inline void uart_ex_set_overrun_irq_enabled(uart_inst_t *uart, const bool enabled)
 {
-    hw_write_masked(
-        &uart_get_hw(uart)->imsc, (bool_to_bit(enabled) << UART_UARTIMSC_OEIM_LSB), UART_UARTIMSC_OEIM_BITS);
+    if (enabled) {
+        hw_set_bits(&uart_get_hw(uart)->imsc, UART_UARTIMSC_OEIM_BITS);
+    } else {
+        hw_clear_bits(&uart_get_hw(uart)->imsc, UART_UARTIMSC_OEIM_BITS);
+    }
 }
 
 /**
@@ -251,7 +265,7 @@ static inline void uart_ex_set_overrun_irq_enabled(uart_inst_t *uart, const bool
 static inline void uart_ex_clear_overrun(uart_inst_t *uart)
 {
     uart_get_hw(uart)->rsr = 0;
-    hw_set_bits(&uart_get_hw(uart)->icr, UART_UARTICR_OEIC_BITS);
+    uart_get_hw(uart)->icr = UART_UARTICR_OEIC_BITS;
 }
 
 /**
@@ -275,7 +289,11 @@ static inline uint32_t uart_ex_get_baudrate(uart_inst_t *uart)
 {
     const uint32_t ibrd = uart_get_hw(uart)->ibrd;
     const uint32_t fbrd = uart_get_hw(uart)->fbrd;
-    return (4 * clock_get_hz(UART_CLOCK_NUM(uart))) / ((64 * ibrd) + fbrd);
+    const uint32_t denom = (64U * ibrd) + fbrd;
+    if (denom == 0U) {
+        return 0U;
+    }
+    return ((4U * clock_get_hz(UART_CLOCK_NUM(uart))) + (denom / 2U)) / denom;
 }
 
 /**
@@ -287,6 +305,26 @@ static inline uint32_t uart_ex_get_baudrate(uart_inst_t *uart)
 static inline bool uart_ex_is_transmitting(uart_inst_t *uart)
 {
     return ((uart_get_hw(uart)->fr & UART_UARTFR_BUSY_BITS) != 0);
+}
+
+/**
+ * \brief Drive or release the PL011 TX break condition without disabling the UART or receiver.
+ *
+ * Writes only \c UARTLCR_H.BRK directly instead of calling Pico SDK \c uart_set_break():
+ * the SDK helper disables \c UARTEN/\c TXE/\c RXE and busy-waits 15 bit times, which starves
+ * incoming full-duplex RX bytes and holds the bridge mutex across low baud rates. PL011
+ * finishes transmitting any in-flight character before holding TX low when \c BRK is asserted.
+ *
+ * \param[in] uart    RP2040 UART instance.
+ * \param[in] enabled \c true to assert continuous low TX break; \c false to resume normal TX.
+ */
+static inline void uart_ex_set_break(uart_inst_t *uart, const bool enabled)
+{
+    if (enabled) {
+        hw_set_bits(&uart_get_hw(uart)->lcr_h, UART_UARTLCR_H_BRK_BITS);
+    } else {
+        hw_clear_bits(&uart_get_hw(uart)->lcr_h, UART_UARTLCR_H_BRK_BITS);
+    }
 }
 
 #endif /* MIOLINK_UART_EX_H */

@@ -1,0 +1,177 @@
+--- a/src/target/cortexm.c
++++ b/src/target/cortexm.c
+@@ -73,4 +73,10 @@
+ static void cortexm_regs_write(target_s *target, const void *data);
+ static uint32_t cortexm_pc_read(target_s *target);
++/**
++ * \brief Wait for a halted core to complete the selected register transfer.
++ * \param[in] target GDB target with a pending DCRSR transaction.
++ * \return True on S_REGRDY, false on timeout or a transport error.
++ */
++static bool cortexm_reg_ready(target_s *target);
+ static size_t cortexm_reg_read(target_s *target, uint32_t reg, void *data, size_t max);
+ static size_t cortexm_reg_write(target_s *target, uint32_t reg, const void *data, size_t max);
+@@ -78,4 +84,12 @@
+ static void cortexm_reset(target_s *target);
+ static target_halt_reason_e cortexm_halt_poll(target_s *target, target_addr64_t *watch);
++/**
++ * \brief Check for a hardware halt, preserving pre-existing exception state during attach.
++ * \param[in] target Cortex-M target.
++ * \param[out] watch Optional watchpoint address.
++ * \param[in] attaching Skip exception unwind and semihosting until the debugger owns the core.
++ * \return Halt status, including a confirmed halt request on attach.
++ */
++static target_halt_reason_e cortexm_poll_stop(target_s *target, target_addr64_t *watch, bool attaching);
+ static void cortexm_halt_request(target_s *target);
+ static int cortexm_fault_unwind(target_s *target);
+@@ -541,14 +555,23 @@
+ 	target_check_error(target);
+ 
+-	/* Try to halt the core, and then check that it worked (which also resets the halt reason) */
+-	target_halt_request(target);
+-	platform_timeout_s timeout;
+-	platform_timeout_set(&timeout, 250);
+-	target_halt_reason_e reason = TARGET_HALT_RUNNING;
+-	while (!platform_timeout_is_expired(&timeout) && reason == TARGET_HALT_RUNNING)
+-		reason = target_halt_poll(target, NULL);
+-	/* If we did not succeed, we must abort at this point. */
+-	if (reason == TARGET_HALT_FAULT || reason == TARGET_HALT_ERROR)
+-		return false;
++    target_halt_request(target);
++    /* AP discovery normally releases nRST. A still asserted reset can keep S_HALT low. */
++    const bool held = (connect_assert_nrst && platform_nrst_get_val());
++    if (held) {
++        const bool error = target_mem32_write32(target, CORTEXM_DEMCR, priv->demcr);
++        platform_nrst_set_val(false);
++        if (error) {
++            return false;
++        }
++    }
++    platform_timeout_s timeout = {0};
++    platform_timeout_set(&timeout, held ? 1000U : 250U);
++    target_halt_reason_e reason = TARGET_HALT_RUNNING;
++    while ((!platform_timeout_is_expired(&timeout)) && (reason == TARGET_HALT_RUNNING)) {
++        reason = cortexm_poll_stop(target, NULL, true);
++    }
++    if (reason != TARGET_HALT_REQUEST) {
++        return false;
++    }
+ 
+ 	/* Request halt on reset */
+@@ -766,20 +789,39 @@
+ static size_t cortexm_reg_read(target_s *target, uint32_t reg, void *data, size_t max)
+ {
+-	if (max < 4U)
+-		return 0;
+-	uint32_t *reg_value = data;
+-	target_mem32_write32(target, CORTEXM_DCRSR, dcrsr_regnum(target, reg));
+-	*reg_value = target_mem32_read32(target, CORTEXM_DCRDR);
+-	return 4U;
++    const int selector = dcrsr_regnum(target, reg);
++    if ((max < sizeof(uint32_t)) || (selector < 0) ||
++        (target_mem32_write32(target, CORTEXM_DCRSR, (uint32_t)selector)) || (!cortexm_reg_ready(target)) ||
++        (target_mem32_read(target, data, CORTEXM_DCRDR, sizeof(uint32_t)))) {
++        return 0U;
++    }
++    return sizeof(uint32_t);
+ }
+ 
+ static size_t cortexm_reg_write(target_s *target, uint32_t reg, const void *data, size_t max)
+ {
+-	if (max < 4U)
+-		return 0;
+-	const uint32_t *reg_value = data;
+-	target_mem32_write32(target, CORTEXM_DCRDR, *reg_value);
+-	target_mem32_write32(target, CORTEXM_DCRSR, CORTEXM_DCRSR_REGWnR | dcrsr_regnum(target, reg));
+-	return 4U;
++    const int selector = dcrsr_regnum(target, reg);
++    if ((max < sizeof(uint32_t)) || (selector < 0) ||
++        (target_mem32_write(target, CORTEXM_DCRDR, data, sizeof(uint32_t))) ||
++        (target_mem32_write32(target, CORTEXM_DCRSR, CORTEXM_DCRSR_REGWnR | (uint32_t)selector)) ||
++        (!cortexm_reg_ready(target))) {
++        return 0U;
++    }
++    return sizeof(uint32_t);
++}
++
++static bool cortexm_reg_ready(target_s *const target)
++{
++    platform_timeout_s timeout = {0};
++    platform_timeout_set(&timeout, 50U);
++    do {
++        uint32_t status = 0U;
++        if (target_mem32_read(target, &status, CORTEXM_DHCSR, sizeof(status))) {
++            return false;
++        }
++        if ((status & CORTEXM_DHCSR_S_REGRDY) != 0U) {
++            return true;
++        }
++    } while (!platform_timeout_is_expired(&timeout));
++    return false;
+ }
+ 
+@@ -885,4 +927,9 @@
+ static target_halt_reason_e cortexm_halt_poll(target_s *target, target_addr64_t *watch)
+ {
++    return cortexm_poll_stop(target, watch, false);
++}
++
++static target_halt_reason_e cortexm_poll_stop(target_s *target, target_addr64_t *watch, const bool attaching)
++{
+ 	cortexm_priv_s *priv = target->priv;
+ 
+@@ -890,5 +937,12 @@
+ 	TRY (EXCEPTION_ALL) {
+ 		/* If this times out because the target is in WFI then the target is still running. */
+-		dhcsr = target_mem32_read32(target, CORTEXM_DHCSR);
++        if (attaching) {
++            uint32_t status = 0U;
++            if (!target_mem32_read(target, &status, CORTEXM_DHCSR, sizeof(status))) {
++                dhcsr = status;
++            }
++        } else {
++            dhcsr = target_mem32_read32(target, CORTEXM_DHCSR);
++        }
+ 	}
+ 	CATCH () {
+@@ -915,4 +969,10 @@
+ 	priv->dcache_enabled = ccr & CORTEXM_CCR_DCACHE_ENABLE;
+ 	priv->icache_enabled = ccr & CORTEXM_CCR_ICACHE_ENABLE;
++
++    if (attaching) {
++        /* Erased vectors can cause VCATCH with an invalid stack. Leave the core untouched. */
++        priv->on_bkpt = (dfsr & CORTEXM_DFSR_BKPT) != 0U;
++        return TARGET_HALT_REQUEST;
++    }
+ 
+ 	bool fault = false;
+@@ -1021,6 +1081,5 @@
+ 		/* Read stack for pre-exception registers */
+ 		uint32_t sp = spsel ? regs[CORTEX_REG_PSP] : regs[CORTEX_REG_MSP];
+-		target_mem32_read(target, stack, sp, sizeof(stack));
+-		if (target_check_error(target))
++		if (target_mem32_read(target, stack, sp, sizeof(stack)))
+ 			return 0;
+ 		/* Restore LR and PC to their pre-exception states */
+@@ -1367,7 +1426,9 @@
+ 	/* Read out the information from the target needed to complete the request */
+ 	uint32_t syscall = 0U;
+-	target_reg_read(target, 0, &syscall, sizeof(syscall));
+-	uint32_t r1 = 0U;
+-	target_reg_read(target, 1, &r1, sizeof(r1));
++    uint32_t r1 = 0U;
++    if ((target_reg_read(target, 0U, &syscall, sizeof(syscall)) != sizeof(syscall)) ||
++        (target_reg_read(target, 1U, &r1, sizeof(r1)) != sizeof(r1))) {
++        return true;
++    }
+ 
+ 	/* Hand off to the main semihosting implementation */
+@@ -1375,5 +1436,7 @@
+ 
+ 	/* Write the result back to the target */
+-	target_reg_write(target, 0, &result, sizeof(result));
++    if (target_reg_write(target, 0U, &result, sizeof(result)) != sizeof(result)) {
++        return true;
++    }
+ 	/* Return if the request was in any way interrupted */
+ 	return target->tc->interrupted;

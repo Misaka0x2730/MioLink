@@ -101,6 +101,19 @@ static inline void tap_pio_disable_input_sync(PIO pio, uint32_t pin)
 }
 
 /**
+ * \brief Re-enable 2-stage input synchronizers for one GPIO on the given PIO block.
+ *
+ * \param[in] pio PIO block instance.
+ * \param[in] pin Pin index (0-based) within the PIO GPIO mapping.
+ */
+static inline void tap_pio_enable_input_sync(PIO pio, uint32_t pin)
+{
+    check_pio_param(pio);
+
+    pio->input_sync_bypass &= ~(1UL << pin);
+}
+
+/**
  * \brief Disable every state machine on the given PIO block.
  *
  * \param[in] pio PIO block instance.
@@ -164,6 +177,13 @@ void tap_pio_set_transport(tap_pio_transport_t transport);
  * \return Value recorded by \ref tap_pio_set_transport; \ref TAP_PIO_TRANSPORT_NONE before the first init.
  */
 tap_pio_transport_t tap_pio_get_transport(void);
+
+/**
+ * \brief Check the JTAG transport after a multi-step operation using void TAP callbacks.
+ *
+ * \return \c true when JTAG owns the block and no PIO timeout requires a TAP reset.
+ */
+bool jtagtap_is_ready(void);
 
 /**
  * \brief Claim every state machine of \a pio for the TAP, once.
@@ -304,13 +324,14 @@ bool tap_pio_dma_send_recv_uint8(PIO pio, uint32_t sm, const uint8_t *buffer_sen
  * \brief Set a state machine clock divider from a desired frequency and hardware limits.
  *
  * Clamps \a freq to the range from \c max_interface_freq/65536 through \a max_interface_freq, computes
- * integer/fractional divider, applies it, and restarts the SM clock divider.
+ * the integer/fractional divider (rounded up in 16.8 fixed point so the resulting clock never exceeds
+ * \a freq), applies it, restarts the SM clock divider, and updates the transfer watchdog timeout.
  *
  * \param[in] pio                PIO block instance.
  * \param[in] sm                 State machine index.
  * \param[in] freq               Requested SM frequency (Hz), clamped as above.
  * \param[in] max_interface_freq Upper frequency bound used for divider math (Hz); also caps \a freq.
- * \return Actual frequency after clamping (before rounding to discrete divider steps), i.e. the clamped \a freq input.
+ * \return Effective SM frequency in Hz after clamping and 16.8 fixed-point divider quantisation.
  */
 uint32_t tap_pio_set_sm_freq(PIO pio, uint32_t sm, uint32_t freq, uint32_t max_interface_freq);
 

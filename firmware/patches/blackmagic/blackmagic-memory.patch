@@ -1,0 +1,2755 @@
+--- a/src/target/adiv5.c
++++ b/src/target/adiv5.c
+@@ -243,9 +243,14 @@
+ 	if (!ap) { /* calloc failed: heap exhaustion */
+ 		DEBUG_ERROR("calloc: failed in %s\n", __func__);
++        free(dp);
+ 		return;
+ 	}
+ 	ap->dp = dp;
+ 
+-	rp2040_rescue_probe(ap);
++    /* Only a successfully registered rescue target owns the synthetic AP and its DP. */
++    if (!rp2040_rescue_probe(ap)) {
++        free(ap);
++        free(dp);
++    }
+ }
+ #endif
+@@ -258,7 +263,10 @@
+ 	 * CTRL/STATUS register bit
+ 	 */
+-	if (dp->version)
++	if (dp->version) {
+ 		adiv5_dp_abort(dp, ADIV5_DP_ABORT_STKERRCLR);
+-	else
++		/* ABORT clears the hardware, but a failed IDR still blocks the next AP in the transport. */
++		if (dp->fault)
++			adiv5_dp_error(dp);
++	} else
+ 		/* For JTAG-DPs (which all DPv0 DPs are), use the adiv5_jtag_clear_error routine */
+ 		adiv5_dp_error(dp);
+@@ -383,5 +391,6 @@
+ 	 * is not implemented and attempting to read is is UNPREDICTABLE so we want to avoid doing that.
+ 	 */
+-	if (dp->designer_code != JEP106_MANUFACTURER_ARM || dp->partno != JTAG_IDCODE_PARTNO_SOC400_4BIT) {
++	if (dp->designer_code != JEP106_MANUFACTURER_ARM ||
++		(dp->partno != JTAG_IDCODE_PARTNO_SOC400_4BIT && dp->partno != JTAG_IDCODE_PARTNO_SOC400_8BIT)) {
+ 		/* Ensure that DPIDR is definitely selected */
+ 		adiv5_dp_write(dp, ADIV5_DP_SELECT, ADIV5_DP_BANK0);
+@@ -540,42 +549,47 @@
+ 		}
+ 
+-#ifdef CONFIG_NXP
+-		kinetis_mdm_probe(ap);
+-#endif
+-#ifdef CONFIG_NRF
+-		nrf51_ctrl_ap_probe(ap);
+-		nrf54l_ctrl_ap_probe(ap);
+-#endif
+-#ifdef CONFIG_EFM32
+-		efm32_aap_probe(ap);
+-#endif
+-#ifdef CONFIG_NXP
+-		lpc55_dmap_probe(ap);
+-#endif
+-
+-		if (ADIV5_AP_IDR_CLASS(ap->idr) == ADIV5_AP_IDR_CLASS_MEM) {
+-			/* Try to prepare the AP if it seems to be a AHB3 MEM-AP */
+-			if (!ap->apsel && ADIV5_AP_IDR_TYPE(ap->idr) == ARM_AP_TYPE_AHB3) {
+-				if (!cortexm_prepare(ap))
+-					DEBUG_WARN("adiv5: Failed to prepare AP, results may be unpredictable\n");
+-			}
+-
+-			/* The rest should only be added after checking ROM table */
+-			adi_ap_component_probe(ap, ap->base, 0, 0);
+-			/* Having completed discovery on this AP, try to resume any halted cores */
+-			adi_ap_resume_cores(ap);
+-
+-			/*
+-			* Due to the Tiva TM4C1294KCDT (among others) repeating the single AP ad-nauseum,
+-			* this check is needed so that we bail rather than repeating the same AP ~256 times.
+-			*/
+-			if (ap->dp->quirks & ADIV5_DP_QUIRK_DUPED_AP) {
+-				adiv5_ap_unref(ap);
+-				adiv5_dp_unref(dp);
+-				return;
+-			}
+-		}
+-
+-		adiv5_ap_unref(ap);
++        TRY (EXCEPTION_ALL) {
++#if defined(CONFIG_NXP)
++            kinetis_mdm_probe(ap);
++#endif
++#if defined(CONFIG_NRF)
++            nrf51_ctrl_ap_probe(ap);
++            nrf54l_ctrl_ap_probe(ap);
++#endif
++#if defined(CONFIG_EFM32)
++            efm32_aap_probe(ap);
++#endif
++#if defined(CONFIG_NXP)
++            lpc55_dmap_probe(ap);
++#endif
++
++            if (ADIV5_AP_IDR_CLASS(ap->idr) == ADIV5_AP_IDR_CLASS_MEM) {
++                /* Try to prepare the AP if it seems to be a AHB3 MEM-AP */
++                if ((!ap->apsel) && (ADIV5_AP_IDR_TYPE(ap->idr) == ARM_AP_TYPE_AHB3)) {
++                    if (!cortexm_prepare(ap)) {
++                        DEBUG_WARN("adiv5: Failed to prepare AP, results may be unpredictable\n");
++                    }
++                }
++
++                /* The rest should only be added after checking ROM table */
++                adi_ap_component_probe(ap, ap->base, 0, 0);
++                /* Having completed discovery on this AP, try to resume any halted cores */
++                adi_ap_resume_cores(ap);
++            }
++        }
++        CATCH () {
++        default:
++            /* Drop the enumerator's AP reference before the transport unwinds the DP and targets. */
++            adiv5_ap_unref(ap);
++            raise_exception(exception_frame.type, exception_frame.msg);
++            return;
++        }
++        /* Some Tiva parts repeat the same AP for every index. */
++        const bool duplicate = ((ADIV5_AP_IDR_CLASS(ap->idr) == ADIV5_AP_IDR_CLASS_MEM) &&
++            ((dp->quirks & ADIV5_DP_QUIRK_DUPED_AP) != 0U));
++        adiv5_ap_unref(ap);
++        if (duplicate) {
++            break;
++        }
+ 	}
+ 	adiv5_dp_unref(dp);
+@@ -684,5 +698,5 @@
+ 
+ void adiv5_mem_write_bytes(
+-	adiv5_access_port_s *const ap, const target_addr64_t dest, const void *src, const size_t len, const align_e align)
++	adiv5_access_port_s *const ap, const target_addr64_t dest, const void *src, const size_t len, const align_e requested)
+ {
+ 	/* Do nothing and return if there's nothing to write */
+@@ -692,4 +706,6 @@
+ 	target_addr64_t begin = dest;
+ 	const target_addr64_t end = begin + len;
++	/* DRW carries one 32-bit word per transfer, even when the flash controller uses x64 programming. */
++	const align_e align = requested == ALIGN_64BIT ? ALIGN_32BIT : requested;
+ 	/* Calculate how much each loop will increment the destination address by */
+ 	const uint8_t stride = 1U << align;
+--- a/src/target/stm32f1.c
++++ b/src/target/stm32f1.c
+@@ -1087,16 +1087,27 @@
+ static bool stm32f1_flash_unlock(target_s *const target, const uint32_t bank_offset)
+ {
+-	target_mem32_write32(target, STM32F1_FPEC_KEY + bank_offset, STM32F1_FPEC_KEY1);
+-	target_mem32_write32(target, STM32F1_FPEC_KEY + bank_offset, STM32F1_FPEC_KEY2);
+-	uint32_t ctrl = target_mem32_read32(target, STM32F1_FPEC_CTRL + bank_offset);
+-	if (ctrl & STM32F1_FPEC_LOCK)
+-		DEBUG_ERROR("unlock failed, cr: 0x%08" PRIx32 "\n", ctrl);
+-	return !(ctrl & STM32F1_FPEC_LOCK);
+-}
+-
+-static inline void stm32f1_flash_clear_eop(target_s *const target, const uint32_t bank_offset)
+-{
+-	const uint32_t status = target_mem32_read32(target, STM32F1_FPEC_STATUS + bank_offset);
+-	target_mem32_write32(target, STM32F1_FPEC_STATUS + bank_offset, status | STM32F1_FPEC_STATUS_EOP); /* EOP is W1C */
++    uint32_t ctrl = 0U;
++    if (target_mem32_read(target, &ctrl, STM32F1_FPEC_CTRL + bank_offset, sizeof(ctrl))) {
++        return false;
++    }
++    if ((ctrl & STM32F1_FPEC_LOCK) == 0U) {
++        return true;
++    }
++    if ((target_mem32_write32(target, STM32F1_FPEC_KEY + bank_offset, STM32F1_FPEC_KEY1)) ||
++        (target_mem32_write32(target, STM32F1_FPEC_KEY + bank_offset, STM32F1_FPEC_KEY2)) ||
++        (target_mem32_read(target, &ctrl, STM32F1_FPEC_CTRL + bank_offset, sizeof(ctrl)))) {
++        return false;
++    }
++    return (ctrl & STM32F1_FPEC_LOCK) == 0U;
++}
++
++static inline bool stm32f1_flash_clear_eop(target_s *const target, const uint32_t bank_offset)
++{
++    uint32_t status = 0U;
++    const target_addr_t reg = STM32F1_FPEC_STATUS + bank_offset;
++    if (target_mem32_read(target, &status, reg, sizeof(status))) {
++        return false;
++    }
++    return !target_mem32_write32(target, reg, status | STM32F1_FPEC_STATUS_EOP);
+ }
+ 
+@@ -1104,16 +1115,14 @@
+ 	target_s *const target, const uint32_t bank_offset, platform_timeout_s *const timeout)
+ {
+-	/* Read FLASH_SR to poll for BSY bit */
+-	uint32_t status = STM32F1_FPEC_STATUS_BSY;
+-	/*
+-	 * Please note that checking EOP here is only legal because every operation is preceded by
+-	 * a call to stm32f1_flash_clear_eop. Without this the flag could be stale from a previous
+-	 * operation and is always set at the end of every program/erase operation.
+-	 * For more information, see FLASH_SR register description §3.4 pg 25.
+-	 * https://www.st.com/resource/en/programming_manual/pm0075-stm32f10xxx-flash-memory-microcontrollers-stmicroelectronics.pdf
+-	 */
+-	while (!(status & STM32F1_FPEC_STATUS_EOP) && (status & STM32F1_FPEC_STATUS_BSY)) {
+-		status = target_mem32_read32(target, STM32F1_FPEC_STATUS + bank_offset);
+-		if (target_check_error(target)) {
++    /* The optional progress timer is rearmed on every print, even for a stuck controller. */
++    platform_timeout_s deadline = {0};
++    platform_timeout_set(&deadline, 120000U);
++    uint32_t status = STM32F1_FPEC_STATUS_BSY;
++    while ((status & STM32F1_FPEC_STATUS_BSY) != 0U) {
++        if (platform_timeout_is_expired(&deadline)) {
++            DEBUG_ERROR("Flash controller busy timeout\n");
++            return false;
++        }
++		if (target_mem32_read(target, &status, STM32F1_FPEC_STATUS + bank_offset, sizeof(status))) {
+ 			DEBUG_ERROR("Lost communications with target");
+ 			return false;
+@@ -1127,11 +1136,9 @@
+ }
+ 
+-static bool stm32f1_is_dual_bank(const uint16_t part_id)
+-{
+-	if (part_id == 0x430U) /* XL-density */
+-		return true;
+-	if (at32f40_is_dual_bank(part_id))
+-		return true;
+-	return false;
++static bool stm32f1_is_dual_bank(target_s *const target)
++{
++	/* A GD32 part ID may cover multiple sizes. Use the bank registered by the probe. */
++	const target_flash_s *const bank = target_flash_for_addr(target, STM32F1_FLASH_BANK2_BASE);
++	return bank && bank->start == STM32F1_FLASH_BANK2_BASE && bank->write == stm32f1_flash_write;
+ }
+ 
+@@ -1149,5 +1156,5 @@
+ 
+ 	/* Unlocked an appropriate flash bank */
+-	if ((stm32f1_is_dual_bank(target->part_id) && end >= STM32F1_FLASH_BANK_SPLIT &&
++	if ((stm32f1_is_dual_bank(target) && end >= STM32F1_FLASH_BANK_SPLIT &&
+ 			!stm32f1_flash_unlock(target, STM32F1_FPEC_BANK2_OFFSET)) ||
+ 		(addr < STM32F1_FLASH_BANK_SPLIT && !stm32f1_flash_unlock(target, 0)))
+@@ -1155,12 +1162,13 @@
+ 
+ 	const uint32_t bank_offset = stm32f1_bank_offset_for(addr);
+-	stm32f1_flash_clear_eop(target, bank_offset);
+-
+-	/* Flash page erase instruction */
+-	target_mem32_write32(target, STM32F1_FPEC_CTRL + bank_offset, STM32F1_FPEC_PER);
+-	/* write address to FMA */
+-	target_mem32_write32(target, STM32F1_FPEC_ADDR + bank_offset, addr);
+-	/* Flash page erase start instruction */
+-	target_mem32_write32(target, STM32F1_FPEC_CTRL + bank_offset, STM32F1_FPEC_STRT | STM32F1_FPEC_PER);
++    if (!stm32f1_flash_clear_eop(target, bank_offset)) {
++        return false;
++    }
++
++    if ((target_mem32_write32(target, STM32F1_FPEC_CTRL + bank_offset, STM32F1_FPEC_PER)) ||
++        (target_mem32_write32(target, STM32F1_FPEC_ADDR + bank_offset, addr)) ||
++        (target_mem32_write32(target, STM32F1_FPEC_CTRL + bank_offset, STM32F1_FPEC_STRT | STM32F1_FPEC_PER))) {
++        return false;
++    }
+ 
+ 	/* Wait for completion or an error */
+@@ -1182,4 +1190,6 @@
+ 	target_s *target = flash->t;
+ 	const size_t offset = stm32f1_bank1_length(dest, len);
++	if (offset != len && !stm32f1_is_dual_bank(target))
++		return false;
+ 
+ 	/* Allow wider writes on Gigadevices and Arterytek */
+@@ -1188,12 +1198,16 @@
+ 	/* Start by writing any bank 1 data */
+ 	if (offset) {
+-		stm32f1_flash_clear_eop(target, STM32F1_FPEC_BANK1_OFFSET);
+-
+-		target_mem32_write32(target, STM32F1_FPEC_CTRL, STM32F1_FPEC_PG);
++        if (!stm32f1_flash_clear_eop(target, STM32F1_FPEC_BANK1_OFFSET)) {
++            return false;
++        }
++
++		if (target_mem32_write32(target, STM32F1_FPEC_CTRL, STM32F1_FPEC_PG))
++			return false;
+ 		/* Use the target API instead of a direct Cortex-M call for GD32VF103 parts */
+-		if (target->designer_code == JEP106_MANUFACTURER_ANDES && target->cpuid == 0x80000022U)
+-			target_mem32_write(target, dest, src, offset);
+-		else
+-			cortexm_mem_write_aligned(target, dest, src, offset, psize);
++		if (target->designer_code == JEP106_MANUFACTURER_ANDES && target->cpuid == 0x80000022U) {
++			if (target_mem32_write(target, dest, src, offset))
++				return false;
++		} else if (cortexm_mem_write_aligned(target, dest, src, offset, psize))
++			return false;
+ 
+ 		/* Wait for completion or an error */
+@@ -1204,14 +1218,18 @@
+ 	/* If there's anything to write left over and we're on a part with a second bank, write to bank 2 */
+ 	const size_t remainder = len - offset;
+-	if (stm32f1_is_dual_bank(target->part_id) && remainder) {
++	if (remainder) {
+ 		const uint8_t *data = src;
+-		stm32f1_flash_clear_eop(target, STM32F1_FPEC_BANK2_OFFSET);
+-
+-		target_mem32_write32(target, STM32F1_FPEC_CTRL + STM32F1_FPEC_BANK2_OFFSET, STM32F1_FPEC_PG);
++        if (!stm32f1_flash_clear_eop(target, STM32F1_FPEC_BANK2_OFFSET)) {
++            return false;
++        }
++
++		if (target_mem32_write32(target, STM32F1_FPEC_CTRL + STM32F1_FPEC_BANK2_OFFSET, STM32F1_FPEC_PG))
++			return false;
+ 		/* Use the target API instead of a direct Cortex-M call for GD32VF103 parts */
+-		if (target->designer_code == JEP106_MANUFACTURER_ANDES && target->cpuid == 0x80000022U)
+-			target_mem32_write(target, dest + offset, data + offset, remainder);
+-		else
+-			cortexm_mem_write_aligned(target, dest + offset, data + offset, remainder, psize);
++		if (target->designer_code == JEP106_MANUFACTURER_ANDES && target->cpuid == 0x80000022U) {
++			if (target_mem32_write(target, dest + offset, data + offset, remainder))
++				return false;
++		} else if (cortexm_mem_write_aligned(target, dest + offset, data + offset, remainder, psize))
++			return false;
+ 
+ 		/* Wait for completion or an error */
+@@ -1229,9 +1247,13 @@
+ 	if (!stm32f1_flash_unlock(target, bank_offset))
+ 		return false;
+-	stm32f1_flash_clear_eop(target, bank_offset);
++    if (!stm32f1_flash_clear_eop(target, bank_offset)) {
++        return false;
++    }
+ 
+ 	/* Flash mass erase start instruction */
+-	target_mem32_write32(target, STM32F1_FPEC_CTRL + bank_offset, STM32F1_FPEC_MER);
+-	target_mem32_write32(target, STM32F1_FPEC_CTRL + bank_offset, STM32F1_FPEC_STRT | STM32F1_FPEC_MER);
++    if ((target_mem32_write32(target, STM32F1_FPEC_CTRL + bank_offset, STM32F1_FPEC_MER)) ||
++        (target_mem32_write32(target, STM32F1_FPEC_CTRL + bank_offset, STM32F1_FPEC_STRT | STM32F1_FPEC_MER))) {
++        return false;
++    }
+ 
+ 	/* Wait for completion or an error */
+@@ -1248,5 +1270,5 @@
+ 
+ 	/* If we're on a part that has a second bank, mass erase that bank too */
+-	if (stm32f1_is_dual_bank(target->part_id))
++	if (stm32f1_is_dual_bank(target))
+ 		return stm32f1_mass_erase_bank(target, STM32F1_FPEC_BANK2_OFFSET, print_progess);
+ 	return true;
+@@ -1272,9 +1294,13 @@
+ static bool stm32f1_option_erase(target_s *const target)
+ {
+-	stm32f1_flash_clear_eop(target, STM32F1_FPEC_BANK1_OFFSET);
+-
+-	/* Erase option bytes instruction */
+-	target_mem32_write32(target, STM32F1_FPEC_CTRL, STM32F1_FPEC_OPTER | STM32F1_FPEC_OPTWRE);
+-	target_mem32_write32(target, STM32F1_FPEC_CTRL, STM32F1_FPEC_STRT | STM32F1_FPEC_OPTER | STM32F1_FPEC_OPTWRE);
++    if (!stm32f1_flash_clear_eop(target, STM32F1_FPEC_BANK1_OFFSET)) {
++        return false;
++    }
++
++    const uint32_t ctrl = STM32F1_FPEC_OPTER | STM32F1_FPEC_OPTWRE;
++    if ((target_mem32_write32(target, STM32F1_FPEC_CTRL, ctrl)) ||
++        (target_mem32_write32(target, STM32F1_FPEC_CTRL, STM32F1_FPEC_STRT | ctrl))) {
++        return false;
++    }
+ 
+ 	/* Wait for completion or an error */
+@@ -1288,14 +1314,16 @@
+ 		return true;
+ 
+-	stm32f1_flash_clear_eop(target, STM32F1_FPEC_BANK1_OFFSET);
+-
+-	/* Program option bytes instruction */
+-	target_mem32_write32(target, STM32F1_FPEC_CTRL, STM32F1_FPEC_OPTPG | STM32F1_FPEC_OPTWRE);
+-
+-	const uint32_t addr = STM32F1_FPEC_OBP_RDP + (offset * 2U);
+-	if (write16_broken)
+-		target_mem32_write32(target, addr, 0xffff0000U | value);
+-	else
+-		target_mem32_write16(target, addr, value);
++    if (!stm32f1_flash_clear_eop(target, STM32F1_FPEC_BANK1_OFFSET)) {
++        return false;
++    }
++
++    const uint32_t addr = STM32F1_FPEC_OBP_RDP + (offset * 2U);
++    if (target_mem32_write32(target, STM32F1_FPEC_CTRL, STM32F1_FPEC_OPTPG | STM32F1_FPEC_OPTWRE)) {
++        return false;
++    }
++    if (write16_broken ? target_mem32_write32(target, addr, 0xffff0000U | value) :
++                         target_mem32_write16(target, addr, value)) {
++        return false;
++    }
+ 
+ 	/* Wait for completion or an error */
+@@ -1322,9 +1350,12 @@
+ 		return false;
+ 
+-	uint16_t opt_val[AT32F4_OB_COUNT];
++    uint16_t opt_val[AT32F4_OB_COUNT] = {0};
+ 	/* Retrieve old values */
+ 	for (size_t i = 0U; i < ob_count * 2U; i += 4U) {
+ 		const size_t offset = i >> 1U;
+-		uint32_t val = target_mem32_read32(target, STM32F1_FPEC_OBP_RDP + i);
++        uint32_t val = 0U;
++        if (target_mem32_read(target, &val, STM32F1_FPEC_OBP_RDP + i, sizeof(val))) {
++            return false;
++        }
+ 		opt_val[offset] = val & 0xffffU;
+ 		opt_val[offset + 1U] = val >> 16U;
+@@ -1334,14 +1365,14 @@
+ 		return true;
+ 
+-	/* Check for erased value */
+-	if (opt_val[index] != 0xffffU && !stm32f1_option_erase(target))
+-		return false;
+-	opt_val[index] = value;
+-
+-	/*
+-	 * Write changed values, taking into account if we can use 32- or have to use 16-bit writes.
+-	 * GD32E230 is a special case as target_mem32_write16 does not work
+-	 */
+-	const bool write16_broken = target->part_id == 0x410U && (target->cpuid & CORTEX_CPUID_PARTNO_MASK) == CORTEX_M23;
++    /* Only restore other halfwords if the option page actually needed erasing. */
++    const bool write16_broken = (target->part_id == 0x410U) &&
++        ((target->cpuid & CORTEX_CPUID_PARTNO_MASK) == CORTEX_M23);
++    if (opt_val[index] == 0xffffU) {
++        return stm32f1_option_write_erased(target, index, value, write16_broken);
++    }
++    if (!stm32f1_option_erase(target)) {
++        return false;
++    }
++    opt_val[index] = value;
+ 	for (size_t i = 0U; i < ob_count; ++i) {
+ 		if (!stm32f1_option_write_erased(target, i, opt_val[i], write16_broken))
+@@ -1354,18 +1385,31 @@
+ static bool stm32f1_cmd_option(target_s *const target, const int argc, const char **const argv)
+ {
+-	const uint32_t read_protected =
+-		target_mem32_read32(target, STM32F1_FPEC_OPTION_BYTE) & STM32F1_FPEC_OPTION_BYTE_RDPRT;
+-	const bool erase_requested = argc == 2 && strcmp(argv[1], "erase") == 0;
+-	/* Fast-exit if the Flash is not readable and the user didn't ask us to erase the option bytes */
+-	if (read_protected && !erase_requested) {
+-		tc_printf(target, "Device is Read Protected\nUse `monitor option erase` to unprotect and erase device\n");
+-		return true;
+-	}
+-
+-	/* Unprotect the option bytes so we can modify them */
+-	if (!stm32f1_flash_unlock(target, STM32F1_FPEC_BANK1_OFFSET))
+-		return false;
+-	target_mem32_write32(target, STM32F1_FPEC_OPTION_KEY, STM32F1_FPEC_KEY1);
+-	target_mem32_write32(target, STM32F1_FPEC_OPTION_KEY, STM32F1_FPEC_KEY2);
++    const bool erase_requested = (argc == 2) && (strcmp(argv[1], "erase") == 0);
++    const uint16_t ob_count = (strncmp(target->driver, "AT32F403A/407", 13U) == 0) ? AT32F4_OB_COUNT :
++        STM32F1_OB_COUNT;
++    uint32_t addr = 0U;
++    uint32_t val = 0U;
++    if ((argc > 1) && (target->flash_mode || (strcmp(argv[0], "option") != 0))) {
++        return false;
++    }
++    if ((argc != 1) && (!erase_requested) && ((argc != 3) || (!target_parse_u32(argv[1], &addr)) ||
++        (!target_parse_u32(argv[2], &val)) || (val > UINT16_MAX) || ((addr & 1U) != 0U) ||
++        ((addr - STM32F1_FPEC_OBP_RDP) >= (2U * ob_count)))) {
++        return false;
++    }
++
++    uint32_t status = 0U;
++    if (target_mem32_read(target, &status, STM32F1_FPEC_OPTION_BYTE, sizeof(status))) {
++        return false;
++    }
++    if (((status & STM32F1_FPEC_OPTION_BYTE_RDPRT) != 0U) && (!erase_requested)) {
++        tc_printf(target, "Device is Read Protected\nUse monitor option erase to unprotect and erase device\n");
++        return argc == 1;
++    }
++    if ((argc > 1) && ((!stm32f1_flash_unlock(target, STM32F1_FPEC_BANK1_OFFSET)) ||
++        (target_mem32_write32(target, STM32F1_FPEC_OPTION_KEY, STM32F1_FPEC_KEY1)) ||
++        (target_mem32_write32(target, STM32F1_FPEC_OPTION_KEY, STM32F1_FPEC_KEY2)))) {
++        return false;
++    }
+ 
+ 	if (erase_requested) {
+@@ -1382,23 +1426,18 @@
+ 		if (!stm32f1_option_write_erased(target, 0U, stm32f1_flash_readable_key(target), write16_broken))
+ 			return false;
+-	} else if (argc == 3) {
+-		/* If 3 arguments are given, assume the second is an address, and the third a value */
+-		const uint32_t addr = strtoul(argv[1], NULL, 0);
+-		const uint32_t val = strtoul(argv[2], NULL, 0);
+-		/* Try and program the new option value to the requested option byte */
+-		if (!stm32f1_option_write(target, addr, val))
+-			return false;
+-	} else {
+-		tc_printf(target, "usage: monitor option erase\n");
+-		tc_printf(target, "usage: monitor option <addr> <value>\n");
+-	}
+-
+-	/* Arterytek AT32F403A/F407 (and F413) have 24 option byte halfwords (48 bytes) */
+-	const uint16_t ob_count = !strncmp(target->driver, "AT32F403A/407", 13) ? AT32F4_OB_COUNT : STM32F1_OB_COUNT;
+-
+-	/* When all gets said and done, display the current option bytes values */
+-	for (size_t i = 0U; i < ob_count * 2U; i += 4U) {
+-		const uint32_t addr = STM32F1_FPEC_OBP_RDP + i;
+-		const uint32_t val = target_mem32_read32(target, addr);
++    } else if (argc == 3) {
++        if (!stm32f1_option_write(target, addr, (uint16_t)val)) {
++            return false;
++        }
++    } else {
++        tc_printf(target, "usage: monitor option erase\n");
++        tc_printf(target, "usage: monitor option <addr> <value>\n");
++    }
++
++    for (size_t i = 0U; i < (ob_count * 2U); i += 4U) {
++        addr = STM32F1_FPEC_OBP_RDP + i;
++        if (target_mem32_read(target, &val, addr, sizeof(val))) {
++            return false;
++        }
+ 		tc_printf(target, "0x%08" PRIX32 ": 0x%04" PRIX32 "\n", addr, val & 0xffffU);
+ 		tc_printf(target, "0x%08" PRIX32 ": 0x%04" PRIX32 "\n", addr + 2U, val >> 16U);
+--- a/src/target/stm32f4.c
++++ b/src/target/stm32f4.c
+@@ -456,6 +456,14 @@
+ 
+ 		if (dual_bank) {
+-			const uint32_t option_ctrl = target_mem32_read32(target, STM32F4_FPEC_OPTION_CTRL);
+-			use_dual_bank = !(option_ctrl & STM32F4_FPEC_OPTION_CTRL_nDBANK);
++            uint32_t option_ctrl = 0U;
++            /* On F76x/F77x, the density determines the bank boundary and sector numbers (RM0410). */
++            if ((target_mem32_read(target, &max_flashsize, STM32F7_FLASH_SIZE, sizeof(max_flashsize))) ||
++                ((max_flashsize != 1024U) && (max_flashsize != 2048U)) ||
++                (target_mem32_read(target, &option_ctrl, STM32F4_FPEC_OPTION_CTRL, sizeof(option_ctrl)))) {
++                target_mem_map_free(target);
++                stm32f4_detach(target);
++                return false;
++            }
++            use_dual_bank = (option_ctrl & STM32F4_FPEC_OPTION_CTRL_nDBANK) == 0U;
+ 		}
+ 	} else {
+@@ -480,9 +488,17 @@
+ 		target_add_ram32(target, STM32F4_AHB_SRAM_BASE, ram_size);
+ 
+-		if (dual_bank && max_flashsize < 2048U) {
+-			/* Check the dual-bank status on 1MiB Flash devices */
+-			const uint32_t option_ctrl = target_mem32_read32(target, STM32F4_FPEC_OPTION_CTRL);
+-			use_dual_bank = !(option_ctrl & STM32F4_FPEC_OPTION_CTRL_DB1M);
+-		}
++        if (dual_bank) {
++            uint32_t option_ctrl = 0U;
++            /* RM0090 and RM0386: only 1 MiB devices select the bank layout with DB1M. */
++            if ((target_mem32_read(target, &max_flashsize, STM32F4_FLASH_SIZE, sizeof(max_flashsize))) ||
++                ((max_flashsize != 512U) && (max_flashsize != 1024U) && (max_flashsize != 2048U)) ||
++                ((max_flashsize == 1024U) &&
++                    (target_mem32_read(target, &option_ctrl, STM32F4_FPEC_OPTION_CTRL, sizeof(option_ctrl))))) {
++                target_mem_map_free(target);
++                stm32f4_detach(target);
++                return false;
++            }
++            use_dual_bank = (max_flashsize == 2048U) || ((option_ctrl & STM32F4_FPEC_OPTION_CTRL_DB1M) != 0U);
++        }
+ 	}
+ 
+@@ -502,5 +518,6 @@
+ 
+ 	/* For parts that have large sectors, the Flash map is built with different sector sizes */
+-	if (large_sectors) {
++    /* F76x uses the small-sector map on both aliases in dual-bank mode. */
++    if ((large_sectors) && (!use_dual_bank)) {
+ 		/*
+ 		 * The first 0x40000 bytes of the Flash bank use smaller sector sizes.
+@@ -586,20 +603,34 @@
+ }
+ 
+-static void stm32f4_flash_unlock(target_s *const target)
+-{
+-	if (target_mem32_read32(target, STM32F4_FPEC_CTRL) & STM32F4_FPEC_CTRL_LOCK) {
+-		/* Enable FPEC controller access */
+-		target_mem32_write32(target, STM32F4_FPEC_KEY, STM32F4_FPEC_KEY1);
+-		target_mem32_write32(target, STM32F4_FPEC_KEY, STM32F4_FPEC_KEY2);
+-	}
++static bool stm32f4_flash_unlock(target_s *const target)
++{
++    uint32_t ctrl = 0U;
++    if (target_mem32_read(target, &ctrl, STM32F4_FPEC_CTRL, sizeof(ctrl))) {
++        return false;
++    }
++    if ((ctrl & STM32F4_FPEC_CTRL_LOCK) == 0U) {
++        return true;
++    }
++    if ((target_mem32_write32(target, STM32F4_FPEC_KEY, STM32F4_FPEC_KEY1)) ||
++        (target_mem32_write32(target, STM32F4_FPEC_KEY, STM32F4_FPEC_KEY2)) ||
++        (target_mem32_read(target, &ctrl, STM32F4_FPEC_CTRL, sizeof(ctrl)))) {
++        return false;
++    }
++    return (ctrl & STM32F4_FPEC_CTRL_LOCK) == 0U;
+ }
+ 
+ static bool stm32f4_flash_busy_wait(target_s *const target, platform_timeout_s *const timeout)
+ {
+-	/* Read FLASH_SR to poll for BSY bit */
+-	uint32_t status = STM32F4_FPEC_STATUS_BUSY;
+-	while (status & STM32F4_FPEC_STATUS_BUSY) {
+-		status = target_mem32_read32(target, STM32F4_FPEC_STATUS);
+-		if ((status & STM32F4_FPEC_STATUS_ERROR_MASK) || target_check_error(target)) {
++    /* The optional progress timer is rearmed on every print, even for a stuck controller. */
++    platform_timeout_s deadline = {0};
++    platform_timeout_set(&deadline, 120000U);
++    uint32_t status = STM32F4_FPEC_STATUS_BUSY;
++    while ((status & STM32F4_FPEC_STATUS_BUSY) != 0U) {
++        if (platform_timeout_is_expired(&deadline)) {
++            DEBUG_ERROR("Flash controller busy timeout\n");
++            return false;
++        }
++		if (target_mem32_read(target, &status, STM32F4_FPEC_STATUS, sizeof(status)) ||
++			(status & STM32F4_FPEC_STATUS_ERROR_MASK)) {
+ 			DEBUG_ERROR("stm32f4 flash error 0x%" PRIx32 "\n", status);
+ 			return false;
+@@ -616,5 +647,7 @@
+ 	target_s *const target = target_flash->t;
+ 	const stm32f4_flash_s *const flash = (stm32f4_flash_s *)target_flash;
+-	stm32f4_flash_unlock(target);
++    if (!stm32f4_flash_unlock(target)) {
++        return false;
++    }
+ 
+ 	const align_e psize = ((const stm32f4_priv_s *)target->target_storage)->psize;
+@@ -626,6 +659,8 @@
+ 	const uint32_t ctrl = STM32F4_FPEC_CTRL_EOPIE | STM32F4_FPEC_CTRL_ERRIE | STM32F4_FPEC_CTRL_SER |
+ 		(psize * STM32F4_FPEC_CTRL_PSIZE16) | (sector << 3U);
+-	target_mem32_write32(target, STM32F4_FPEC_CTRL, ctrl);
+-	target_mem32_write32(target, STM32F4_FPEC_CTRL, ctrl | STM32F4_FPEC_CTRL_STRT);
++    if ((target_mem32_write32(target, STM32F4_FPEC_CTRL, ctrl)) ||
++        (target_mem32_write32(target, STM32F4_FPEC_CTRL, ctrl | STM32F4_FPEC_CTRL_STRT))) {
++        return false;
++    }
+ 
+ 	/* Wait for completion or an error */
+@@ -642,6 +677,7 @@
+ 
+ 	const align_e psize = ((const stm32f4_priv_s *)target->target_storage)->psize;
+-	target_mem32_write32(target, STM32F4_FPEC_CTRL, (psize * STM32F4_FPEC_CTRL_PSIZE16) | STM32F4_FPEC_CTRL_PG);
+-	cortexm_mem_write_aligned(target, dest, src, len, psize);
++	if (target_mem32_write32(target, STM32F4_FPEC_CTRL, (psize * STM32F4_FPEC_CTRL_PSIZE16) | STM32F4_FPEC_CTRL_PG) ||
++		cortexm_mem_write_aligned(target, dest, src, len, psize))
++		return false;
+ 
+ 	/* Wait for completion or an error */
+@@ -653,10 +689,14 @@
+ 	/* XXX: Is it correct to grab the most recently added Flash region here? What is this really trying to do? */
+ 	stm32f4_flash_s *stm32f4_flash = (stm32f4_flash_s *)target->flash;
+-	stm32f4_flash_unlock(target);
++    if ((stm32f4_flash == NULL) || (!stm32f4_flash_unlock(target))) {
++        return false;
++    }
+ 
+ 	/* Flash mass erase start instruction */
+ 	const uint32_t ctrl = STM32F4_FPEC_CTRL_MER | (stm32f4_flash->bank_split ? STM32F4_FPEC_CTRL_MER1 : 0);
+-	target_mem32_write32(target, STM32F4_FPEC_CTRL, ctrl);
+-	target_mem32_write32(target, STM32F4_FPEC_CTRL, ctrl | STM32F4_FPEC_CTRL_STRT);
++    if ((target_mem32_write32(target, STM32F4_FPEC_CTRL, ctrl)) ||
++        (target_mem32_write32(target, STM32F4_FPEC_CTRL, ctrl | STM32F4_FPEC_CTRL_STRT))) {
++        return false;
++    }
+ 
+ 	/* Wait for completion or an error */
+@@ -746,5 +786,8 @@
+ {
+ 	val[0] &= ~(STM32F4_FPEC_OPTION_CTRL_OPTSTRT | STM32F4_FPEC_OPTION_CTRL_OPTLOCK);
+-	uint32_t optcr = target_mem32_read32(target, STM32F4_FPEC_OPTION_CTRL);
++    uint32_t optcr = 0U;
++    if (target_mem32_read(target, &optcr, STM32F4_FPEC_OPTION_CTRL, sizeof(optcr))) {
++        return false;
++    }
+ 	/* Check if watchdog and read protection is active.
+ 	 * When both are active, watchdog will trigger when erasing
+@@ -758,20 +801,20 @@
+ 		tc_printf(target, "Keeping L1 protection while HW Watchdog fuse is set!\n");
+ 	}
+-	target_mem32_write32(target, STM32F4_FPEC_OPTION_KEY, STM32F4_FPEC_OPTION_KEY1);
+-	target_mem32_write32(target, STM32F4_FPEC_OPTION_KEY, STM32F4_FPEC_OPTION_KEY2);
+-	if (!stm32f4_flash_busy_wait(target, NULL))
+-		return false;
+-
+-	const uint16_t part_id = target->part_id;
+-	/* Write option bytes instruction */
+-	if (stm32f4_opt_bytes_for(part_id) > 1U && count > 1U) {
+-		/* XXX: Do we need to read old value and then set it? */
+-		target_mem32_write32(target, STM32F4_FPEC_OPTION_CTRL + 4U, val[1]);
+-		if (part_id == ID_STM32F72X && count > 2U)
+-			target_mem32_write32(target, STM32F4_FPEC_OPTION_CTRL + 8U, val[2]);
+-	}
+-
+-	target_mem32_write32(target, STM32F4_FPEC_OPTION_CTRL, val[0]);
+-	target_mem32_write32(target, STM32F4_FPEC_OPTION_CTRL, val[0] | STM32F4_FPEC_OPTION_CTRL_OPTSTRT);
++    if ((target_mem32_write32(target, STM32F4_FPEC_OPTION_KEY, STM32F4_FPEC_OPTION_KEY1)) ||
++        (target_mem32_write32(target, STM32F4_FPEC_OPTION_KEY, STM32F4_FPEC_OPTION_KEY2)) ||
++        (!stm32f4_flash_busy_wait(target, NULL))) {
++        return false;
++    }
++
++    /* Never issue OPTSTRT after an incomplete option register transfer. */
++    for (size_t i = 1U; i < count; ++i) {
++        if (target_mem32_write32(target, STM32F4_FPEC_OPTION_CTRL + (4U * i), val[i])) {
++            return false;
++        }
++    }
++    if ((target_mem32_write32(target, STM32F4_FPEC_OPTION_CTRL, val[0])) ||
++        (target_mem32_write32(target, STM32F4_FPEC_OPTION_CTRL, val[0] | STM32F4_FPEC_OPTION_CTRL_OPTSTRT))) {
++        return false;
++    }
+ 
+ 	tc_printf(target, "Erasing flash\nThis may take a few seconds...\n");
+@@ -784,5 +827,7 @@
+ 	tc_printf(target, "\n");
+ 
+-	target_mem32_write32(target, STM32F4_FPEC_OPTION_CTRL, STM32F4_FPEC_OPTION_CTRL_OPTLOCK);
++    if (target_mem32_write32(target, STM32F4_FPEC_OPTION_CTRL, STM32F4_FPEC_OPTION_CTRL_OPTLOCK)) {
++        return false;
++    }
+ 	/* Reset target to reload option bits.*/
+ 	target_reset(target);
+@@ -823,49 +868,38 @@
+ }
+ 
+-static const char option_cmd_erase[] = "erase";
+-static const char option_cmd_write[] = "write";
+-#define OPTION_CMD_LEN(cmd) ARRAY_LENGTH(cmd) - 1U
+-
+-static bool partial_match(const char *const str, const char *const what, const size_t what_len)
+-{
+-	const size_t str_len = strlen(str);
+-	if (str_len > what_len)
+-		return false;
+-	return strncasecmp(str, what, str_len) == 0;
+-}
+-
+ static bool stm32f4_cmd_option(target_s *const target, const int argc, const char **const argv)
+ {
+-	const size_t opt_bytes = stm32f4_opt_bytes_for(target->part_id);
+-	if (argc == 2 && partial_match(argv[1], option_cmd_erase, OPTION_CMD_LEN(option_cmd_erase)))
+-		stm32f4_option_write_default(target);
+-	else if (argc > 2 && partial_match(argv[1], option_cmd_write, OPTION_CMD_LEN(option_cmd_write))) {
+-		uint32_t val[3] = {0};
+-		size_t count = argc > 4 ? 3 : argc - 1;
+-		val[0] = strtoul(argv[2], NULL, 0);
+-		if (argc > 3) {
+-			val[1] = strtoul(argv[3], NULL, 0);
+-			if (argc > 4)
+-				val[2] = strtoul(argv[4], NULL, 0);
+-		}
+-
+-		if (optcr_mask(target, val))
+-			stm32f4_option_write(target, val, count);
+-		else
+-			tc_printf(target, "error\n");
+-	} else {
+-		tc_printf(target, "usage: monitor option erase\n");
+-		tc_printf(target, "usage: monitor option write <OPTCR>%s%s\n", opt_bytes > 1U ? " <OPTCR1>" : "",
+-			opt_bytes == 3U ? " <OPTCR2>" : "");
+-	}
+-
+-	uint32_t val[3] = {0};
+-	val[0] = target_mem32_read32(target, STM32F4_FPEC_OPTION_CTRL);
+-	if (opt_bytes > 1U) {
+-		val[1] = target_mem32_read32(target, STM32F4_FPEC_OPTION_CTRL + 4U);
+-		if (opt_bytes == 3U)
+-			val[2] = target_mem32_read32(target, STM32F4_FPEC_OPTION_CTRL + 8U);
+-	}
+-	optcr_mask(target, val);
++    const size_t opt_bytes = stm32f4_opt_bytes_for(target->part_id);
++    uint32_t val[3] = {0};
++    if ((argc > 1) && (target->flash_mode || (strcmp(argv[0], "option") != 0))) {
++        return false;
++    }
++    if ((argc == 2) && (strcasecmp(argv[1], "erase") == 0)) {
++        if (!stm32f4_option_write_default(target)) {
++            return false;
++        }
++    } else if ((argc == (int)(opt_bytes + 2U)) && (strcasecmp(argv[1], "write") == 0)) {
++        for (size_t i = 0U; i < opt_bytes; ++i) {
++            if (!target_parse_u32(argv[i + 2U], &val[i])) {
++                return false;
++            }
++        }
++        if ((!optcr_mask(target, val)) || (!stm32f4_option_write(target, val, opt_bytes))) {
++            return false;
++        }
++    } else {
++        tc_printf(target, "usage: monitor option erase\n");
++        tc_printf(target, "usage: monitor option write <OPTCR>%s%s\n", opt_bytes > 1U ? " <OPTCR1>" : "",
++            opt_bytes == 3U ? " <OPTCR2>" : "");
++        if (argc != 1) {
++            return false;
++        }
++    }
++    for (size_t i = 0U; i < opt_bytes; ++i) {
++        if (target_mem32_read(target, &val[i], STM32F4_FPEC_OPTION_CTRL + (4U * i), sizeof(val[i]))) {
++            return false;
++        }
++    }
++    optcr_mask(target, val);
+ 	tc_printf(target, "OPTCR: 0x%08" PRIx32, val[0]);
+ 	if (opt_bytes > 1U) {
+--- a/src/target/at32f43x.c
++++ b/src/target/at32f43x.c
+@@ -460,13 +460,17 @@
+ static bool at32f43_flash_unlock(target_s *const target, const uint32_t bank_reg_offset)
+ {
+-	if (target_mem32_read32(target, AT32F43x_FLASH_CTRL + bank_reg_offset) & AT32F43x_FLASH_CTRL_OPLK) {
+-		/* Enable FLASH operations in requested bank */
+-		target_mem32_write32(target, AT32F43x_FLASH_UNLOCK + bank_reg_offset, AT32F43x_FLASH_KEY1);
+-		target_mem32_write32(target, AT32F43x_FLASH_UNLOCK + bank_reg_offset, AT32F43x_FLASH_KEY2);
+-	}
+-	const uint32_t ctrlx = target_mem32_read32(target, AT32F43x_FLASH_CTRL + bank_reg_offset);
+-	if (ctrlx & AT32F43x_FLASH_CTRL_OPLK)
+-		DEBUG_ERROR("%s failed, CTRLx: 0x%08" PRIx32 "\n", __func__, ctrlx);
+-	return !(ctrlx & AT32F43x_FLASH_CTRL_OPLK);
++    uint32_t ctrl = 0U;
++    if (target_mem32_read(target, &ctrl, AT32F43x_FLASH_CTRL + bank_reg_offset, sizeof(ctrl))) {
++        return false;
++    }
++    if ((ctrl & AT32F43x_FLASH_CTRL_OPLK) == 0U) {
++        return true;
++    }
++    if ((target_mem32_write32(target, AT32F43x_FLASH_UNLOCK + bank_reg_offset, AT32F43x_FLASH_KEY1)) ||
++        (target_mem32_write32(target, AT32F43x_FLASH_UNLOCK + bank_reg_offset, AT32F43x_FLASH_KEY2)) ||
++        (target_mem32_read(target, &ctrl, AT32F43x_FLASH_CTRL + bank_reg_offset, sizeof(ctrl)))) {
++        return false;
++    }
++    return (ctrl & AT32F43x_FLASH_CTRL_OPLK) == 0U;
+ }
+ 
+@@ -485,9 +489,12 @@
+ }
+ 
+-static inline void at32f43_flash_clear_eop(target_s *const target, const uint32_t bank_reg_offset)
+-{
+-	const uint32_t status = target_mem32_read32(target, AT32F43x_FLASH_STS + bank_reg_offset);
+-	target_mem32_write32(
+-		target, AT32F43x_FLASH_STS + bank_reg_offset, status | AT32F43x_FLASH_STS_ODF); /* ODF is W1C */
++static inline bool at32f43_flash_clear_eop(target_s *const target, const uint32_t bank_reg_offset)
++{
++    uint32_t status = 0U;
++    const target_addr_t reg = AT32F43x_FLASH_STS + bank_reg_offset;
++    if (target_mem32_read(target, &status, reg, sizeof(status))) {
++        return false;
++    }
++    return !target_mem32_write32(target, reg, status | AT32F43x_FLASH_STS_ODF);
+ }
+ 
+@@ -495,10 +502,14 @@
+ 	target_s *const target, const uint32_t bank_reg_offset, platform_timeout_s *const timeout)
+ {
+-	/* Read FLASH_STS to poll for Operation Busy Flag */
+-	uint32_t status = AT32F43x_FLASH_STS_OBF;
+-	/* Checking for ODF/EOP requires methodically clearing the ODF */
+-	while (!(status & AT32F43x_FLASH_STS_ODF) && (status & AT32F43x_FLASH_STS_OBF)) {
+-		status = target_mem32_read32(target, AT32F43x_FLASH_STS + bank_reg_offset);
+-		if (target_check_error(target)) {
++    /* The optional progress timer is rearmed on every print, even for a stuck controller. */
++    platform_timeout_s deadline = {0};
++    platform_timeout_set(&deadline, 120000U);
++    uint32_t status = AT32F43x_FLASH_STS_OBF;
++    while ((status & AT32F43x_FLASH_STS_OBF) != 0U) {
++        if (platform_timeout_is_expired(&deadline)) {
++            DEBUG_ERROR("Flash controller busy timeout\n");
++            return false;
++        }
++		if (target_mem32_read(target, &status, AT32F43x_FLASH_STS + bank_reg_offset, sizeof(status))) {
+ 			DEBUG_ERROR("Lost communications with target\n");
+ 			return false;
+@@ -507,9 +518,9 @@
+ 			target_print_progress(timeout);
+ 	}
+-	if (status & AT32F43x_FLASH_STS_PRGMERR) {
++	if (status & (AT32F43x_FLASH_STS_PRGMERR | AT32F43x_FLASH_STS_EPPERR)) {
+ 		DEBUG_ERROR("at32f43 flash error, STS: 0x%" PRIx32 "\n", status);
+ 		return false;
+ 	}
+-	return !(status & AT32F43x_FLASH_STS_PRGMERR);
++	return true;
+ }
+ 
+@@ -537,13 +548,14 @@
+ 	const uint32_t bank_reg_offset = flash->bank_reg_offset;
+ 
+-	at32f43_flash_clear_eop(target, bank_reg_offset);
+-
+-	/* Prepare for page/sector erase */
+-	target_mem32_write32(target, AT32F43x_FLASH_CTRL + bank_reg_offset, AT32F43x_FLASH_CTRL_SECERS);
+-	/* Select erased sector by its address */
+-	target_mem32_write32(target, AT32F43x_FLASH_ADDR + bank_reg_offset, addr);
+-	/* Start sector erase operation */
+-	target_mem32_write32(
+-		target, AT32F43x_FLASH_CTRL + bank_reg_offset, AT32F43x_FLASH_CTRL_SECERS | AT32F43x_FLASH_CTRL_ERSTR);
++    if (!at32f43_flash_clear_eop(target, bank_reg_offset)) {
++        return false;
++    }
++
++    const target_addr_t ctrl = AT32F43x_FLASH_CTRL + bank_reg_offset;
++    if ((target_mem32_write32(target, ctrl, AT32F43x_FLASH_CTRL_SECERS)) ||
++        (target_mem32_write32(target, AT32F43x_FLASH_ADDR + bank_reg_offset, addr)) ||
++        (target_mem32_write32(target, ctrl, AT32F43x_FLASH_CTRL_SECERS | AT32F43x_FLASH_CTRL_ERSTR))) {
++        return false;
++    }
+ 
+ 	/* Datasheet: page erase takes 50ms (typ), 500ms (max) */
+@@ -559,9 +571,12 @@
+ 	const align_e psize = ALIGN_32BIT;
+ 
+-	at32f43_flash_clear_eop(target, bank_reg_offset);
++    if (!at32f43_flash_clear_eop(target, bank_reg_offset)) {
++        return false;
++    }
+ 
+ 	/* Write to bank corresponding to flash region */
+-	target_mem32_write32(target, AT32F43x_FLASH_CTRL + bank_reg_offset, AT32F43x_FLASH_CTRL_FPRGM);
+-	cortexm_mem_write_aligned(target, dest, src, len, psize);
++	if (target_mem32_write32(target, AT32F43x_FLASH_CTRL + bank_reg_offset, AT32F43x_FLASH_CTRL_FPRGM) ||
++		cortexm_mem_write_aligned(target, dest, src, len, psize))
++		return false;
+ 
+ 	/* Datasheet: flash programming takes 50us (typ), 200us (max) */
+@@ -575,10 +590,14 @@
+ 	if (!at32f43_flash_unlock(target, bank_reg_offset))
+ 		return false;
+-	at32f43_flash_clear_eop(target, bank_reg_offset);
++    if (!at32f43_flash_clear_eop(target, bank_reg_offset)) {
++        return false;
++    }
+ 
+ 	/* Flash mass erase start instruction */
+-	target_mem32_write32(target, AT32F43x_FLASH_CTRL + bank_reg_offset, AT32F43x_FLASH_CTRL_BANKERS);
+-	target_mem32_write32(
+-		target, AT32F43x_FLASH_CTRL + bank_reg_offset, AT32F43x_FLASH_CTRL_BANKERS | AT32F43x_FLASH_CTRL_ERSTR);
++    const target_addr_t ctrl = AT32F43x_FLASH_CTRL + bank_reg_offset;
++    if ((target_mem32_write32(target, ctrl, AT32F43x_FLASH_CTRL_BANKERS)) ||
++        (target_mem32_write32(target, ctrl, AT32F43x_FLASH_CTRL_BANKERS | AT32F43x_FLASH_CTRL_ERSTR))) {
++        return false;
++    }
+ 
+ 	return at32f43_flash_busy_wait(target, bank_reg_offset, timeout);
+@@ -587,4 +606,8 @@
+ static bool at32f43_mass_erase(target_s *const target, platform_timeout_s *const print_progess)
+ {
++    /* Detection can succeed without a flash map, e.g. when FLASHSIZE reads as 0xffff. */
++    if (target->flash == NULL) {
++        return false;
++    }
+ 	/* Datasheet: bank erase takes seconds to complete */
+ 	if (!at32f43_mass_erase_bank(target, AT32F43x_FLASH_BANK1_REG_OFFSET, print_progess))
+@@ -600,5 +623,7 @@
+ {
+ 	/* bank_reg_offset is 0, option bytes belong to first bank */
+-	at32f43_flash_clear_eop(target, 0);
++    if (!at32f43_flash_clear_eop(target, 0)) {
++        return false;
++    }
+ 	DEBUG_TARGET("%s\n", __func__);
+ 
+@@ -616,5 +641,7 @@
+ 		return true;
+ 
+-	at32f43_flash_clear_eop(target, 0);
++    if (!at32f43_flash_clear_eop(target, 0)) {
++        return false;
++    }
+ 
+ 	/* Enable writing User System Data */
+--- a/src/target/cortexar.c
++++ b/src/target/cortexar.c
+@@ -426,4 +426,27 @@
+ }
+ 
++/* A failed DP read returns zero until error recovery. Bound each DCC handshake separately. */
++static bool cortexar_wait_dscr(target_s *const target, const uint32_t mask, const uint32_t expected)
++{
++	adiv5_debug_port_s *const dp = cortex_ap(target)->dp;
++	platform_timeout_s timeout = {0};
++	platform_timeout_set(&timeout, 250U);
++	while (true) {
++		const uint32_t status = adiv5_dp_read(dp, ADIV5_AP_DB(CORTEXAR_BANKED_DCSR));
++		if (dp->fault != 0U) {
++			raise_exception(EXCEPTION_ERROR, "Failed reading DSCR");
++		}
++		if (!cortexar_check_data_abort(target, status)) {
++			return false;
++		}
++		if ((status & mask) == expected) {
++			return true;
++		}
++		if (platform_timeout_is_expired(&timeout)) {
++			raise_exception(EXCEPTION_TIMEOUT, "DSCR wait timed out");
++		}
++	}
++}
++
+ static bool cortexar_run_insn(target_s *const target, const uint32_t insn)
+ {
+@@ -433,10 +456,5 @@
+ 	/* Issue the requested instruction to the core */
+ 	adiv5_dp_write(priv->base.ap->dp, ADIV5_AP_DB(CORTEXAR_BANKED_ITR), insn);
+-	/* Poll for the instruction to complete */
+-	uint32_t status = 0;
+-	while (!(status & CORTEXAR_DBG_DSCR_INSN_COMPLETE))
+-		status = adiv5_dp_read(priv->base.ap->dp, ADIV5_AP_DB(CORTEXAR_BANKED_DCSR));
+-	/* Check if the instruction triggered a synchronous data abort */
+-	return cortexar_check_data_abort(target, status);
++	return cortexar_wait_dscr(target, CORTEXAR_DBG_DSCR_INSN_COMPLETE, CORTEXAR_DBG_DSCR_INSN_COMPLETE);
+ }
+ 
+@@ -448,12 +466,7 @@
+ 	/* Issue the requested instruction to the core */
+ 	adiv5_dp_write(priv->base.ap->dp, ADIV5_AP_DB(CORTEXAR_BANKED_ITR), insn);
+-	/* Poll for the instruction to complete and the data to become ready in the DTR */
+-	uint32_t status = 0;
+-	while ((status & (CORTEXAR_DBG_DSCR_INSN_COMPLETE | CORTEXAR_DBG_DSCR_DTR_READ_READY)) !=
+-		(CORTEXAR_DBG_DSCR_INSN_COMPLETE | CORTEXAR_DBG_DSCR_DTR_READ_READY)) {
+-		status = adiv5_dp_read(priv->base.ap->dp, ADIV5_AP_DB(CORTEXAR_BANKED_DCSR));
+-		/* Check if the instruction triggered a synchronous data abort */
+-		if (!cortexar_check_data_abort(target, status))
+-			return false;
++	const uint32_t ready = CORTEXAR_DBG_DSCR_INSN_COMPLETE | CORTEXAR_DBG_DSCR_DTR_READ_READY;
++	if (!cortexar_wait_dscr(target, ready, ready)) {
++		return false;
+ 	}
+ 	/* Read back the DTR to complete the read and signal success */
+@@ -469,19 +482,11 @@
+ 	/* Set up the data in the DTR for the transaction */
+ 	adiv5_dp_write(priv->base.ap->dp, ADIV5_AP_DB(CORTEXAR_BANKED_DTRTX), data);
+-	/* Poll for the data to become ready in the DTR */
+-	while (!(adiv5_dp_read(priv->base.ap->dp, ADIV5_AP_DB(CORTEXAR_BANKED_DCSR)) & CORTEXAR_DBG_DSCR_DTR_WRITE_DONE))
+-		continue;
++	if (!cortexar_wait_dscr(target, CORTEXAR_DBG_DSCR_DTR_WRITE_DONE, CORTEXAR_DBG_DSCR_DTR_WRITE_DONE)) {
++		return false;
++	}
+ 	/* Issue the requested instruction to the core */
+ 	adiv5_dp_write(priv->base.ap->dp, ADIV5_AP_DB(CORTEXAR_BANKED_ITR), insn);
+-	/* Poll for the instruction to complete and the data to be consumed from the DTR */
+-	uint32_t status = 0;
+-	while ((status & (CORTEXAR_DBG_DSCR_INSN_COMPLETE | CORTEXAR_DBG_DSCR_DTR_WRITE_DONE)) !=
+-		CORTEXAR_DBG_DSCR_INSN_COMPLETE) {
+-		status = adiv5_dp_read(priv->base.ap->dp, ADIV5_AP_DB(CORTEXAR_BANKED_DCSR));
+-		/* Check if the instruction triggered a synchronous data abort */
+-		if (!cortexar_check_data_abort(target, status))
+-			return false;
+-	}
+-	return true;
++	return cortexar_wait_dscr(target, CORTEXAR_DBG_DSCR_INSN_COMPLETE | CORTEXAR_DBG_DSCR_DTR_WRITE_DONE,
++		CORTEXAR_DBG_DSCR_INSN_COMPLETE);
+ }
+ 
+@@ -996,5 +1001,5 @@
+ 
+ /* Fast path for cortexar_mem_read(). Assumes the address to read data from is already loaded in r0. */
+-static inline bool cortexar_mem_read_fast(target_s *const target, uint32_t *const dest, const size_t count)
++static inline bool cortexar_mem_read_fast(target_s *const target, uint8_t *const dest, const size_t count)
+ {
+ 	/* If we need to read more than a couple of uint32_t's, DCC Fast mode makes more sense, so use it. */
+@@ -1015,5 +1020,5 @@
+ 			/* If we've run the instruction at least once, store it */
+ 			if (offset)
+-				dest[offset - 1U] = value;
++				write_le4(dest, (offset - 1U) * 4U, value);
+ 		}
+ 		/* Now read out the status from the DCSR in case anything went wrong */
+@@ -1022,5 +1027,5 @@
+ 		adiv5_dp_write(priv->base.ap->dp, ADIV5_AP_DB(CORTEXAR_BANKED_DCSR), dbg_dcsr | CORTEXAR_DBG_DCSR_DCC_NORMAL);
+ 		/* Grab the value of the last instruction run now it won't run again */
+-		dest[count - 1U] = adiv5_dp_read(priv->base.ap->dp, ADIV5_AP_DB(CORTEXAR_BANKED_DTRRX));
++		write_le4(dest, (count - 1U) * 4U, adiv5_dp_read(priv->base.ap->dp, ADIV5_AP_DB(CORTEXAR_BANKED_DTRRX)));
+ 		/* Check if the instruction triggered a synchronous data abort */
+ 		return cortexar_check_data_abort(target, status);
+@@ -1029,6 +1034,9 @@
+ 	/* Read each of the uint32_t's checking for failure */
+ 	for (size_t offset = 0; offset < count; ++offset) {
+-		if (!cortexar_run_read_insn(target, ARM_LDC_R0_POSTINC4_DTRTX_INSN, dest + offset))
+-			return false; /* Propagate failure if it happens */
++		uint32_t value = 0U;
++		if (!cortexar_run_read_insn(target, ARM_LDC_R0_POSTINC4_DTRTX_INSN, &value)) {
++			return false;
++		}
++		write_le4(dest, offset * 4U, value);
+ 	}
+ 	return true; /* Signal success */
+@@ -1054,7 +1062,8 @@
+ 	}
+ 	/* Use the fast path to read as much as possible before doing a slow path fixup at the end */
+-	if (!cortexar_mem_read_fast(target, (uint32_t *)(data + offset), (length - offset) >> 2U))
++	if (!cortexar_mem_read_fast(target, data + offset, (length - offset) >> 2U))
+ 		return false;
+ 	const uint8_t remainder = (length - offset) & 3U;
++	offset = length - remainder;
+ 	/* If the remainder needs at least 2 more bytes read, do this first */
+ 	if (remainder & 2U) {
+@@ -1099,4 +1108,7 @@
+ void cortexar_mem_read(target_s *const target, void *const dest, const target_addr64_t src, const size_t len)
+ {
++	if (len == 0U) {
++		return;
++	}
+ 	/* If system is not halted, halt temporarily within this function. */
+ 	const bool halted_in_function = cortexar_halt_and_wait(target);
+@@ -1117,5 +1129,5 @@
+ 	/* If the address is 32-bit aligned and we're reading 32 bits at a time, use the fast path */
+ 	if ((src & 3U) == 0U && (len & 3U) == 0U)
+-		cortexar_mem_read_fast(target, (uint32_t *)dest, len >> 2U);
++		cortexar_mem_read_fast(target, dest, len >> 2U);
+ 	else
+ 		cortexar_mem_read_slow(target, (uint8_t *)dest, src, len);
+@@ -1141,5 +1153,5 @@
+ 
+ /* Fast path for cortexar_mem_write(). Assumes the address to read data from is already loaded in r0. */
+-static inline bool cortexar_mem_write_fast(target_s *const target, const uint32_t *const src, const size_t count)
++static inline bool cortexar_mem_write_fast(target_s *const target, const uint8_t *const src, const size_t count)
+ {
+ 	/* If we need to write more than a couple of uint32_t's, DCC Fast mode makes more sense, so use it. */
+@@ -1156,5 +1168,5 @@
+ 		/* Run the transfer, hammering the DTR */
+ 		for (size_t offset = 0; offset < count; ++offset)
+-			adiv5_dp_write(priv->base.ap->dp, ADIV5_AP_DB(CORTEXAR_BANKED_DTRTX), src[offset]);
++			adiv5_dp_write(priv->base.ap->dp, ADIV5_AP_DB(CORTEXAR_BANKED_DTRTX), read_le4(src, offset * 4U));
+ 		/* Now read out the status from the DCSR in case anything went wrong */
+ 		const uint32_t status = adiv5_dp_read(priv->base.ap->dp, ADIV5_AP_DB(CORTEXAR_BANKED_DCSR));
+@@ -1167,5 +1179,5 @@
+ 	/* Write each of the uint32_t's checking for failure */
+ 	for (size_t offset = 0; offset < count; ++offset) {
+-		if (!cortexar_run_write_insn(target, ARM_STC_DTRRX_R0_POSTINC4_INSN, src[offset]))
++		if (!cortexar_run_write_insn(target, ARM_STC_DTRRX_R0_POSTINC4_INSN, read_le4(src, offset * 4U)))
+ 			return false; /* Propagate failure if it happens */
+ 	}
+@@ -1193,7 +1205,8 @@
+ 	}
+ 	/* Use the fast path to write as much as possible before doing a slow path fixup at the end */
+-	if (!cortexar_mem_write_fast(target, (const uint32_t *)(data + offset), (length - offset) >> 2U))
++	if (!cortexar_mem_write_fast(target, data + offset, (length - offset) >> 2U))
+ 		return false;
+ 	const uint8_t remainder = (length - offset) & 3U;
++	offset = length - remainder;
+ 	/* If the remainder needs at least 2 more bytes write, do this first */
+ 	if (remainder & 2U) {
+@@ -1221,4 +1234,7 @@
+ void cortexar_mem_write(target_s *const target, const target_addr64_t dest, const void *const src, const size_t len)
+ {
++	if (len == 0U) {
++		return;
++	}
+ 	/* If system is not halted, halt temporarily within this function. */
+ 	const bool halted_in_function = cortexar_halt_and_wait(target);
+@@ -1252,5 +1268,5 @@
+ 	/* If the address is 32-bit aligned and we're writing 32 bits at a time, use the fast path */
+ 	if ((dest & 3U) == 0U && (len & 3U) == 0U)
+-		cortexar_mem_write_fast(target, (const uint32_t *)src, len >> 2U);
++		cortexar_mem_write_fast(target, src, len >> 2U);
+ 	else
+ 		cortexar_mem_write_slow(target, dest, (const uint8_t *)src, len);
+@@ -1451,5 +1467,7 @@
+ 					breakwatch->type != TARGET_WATCH_ACCESS)
+ 					continue;
+-				*watch = breakwatch->addr;
++				if (watch != NULL) {
++					*watch = breakwatch->addr;
++				}
+ 				break;
+ 			}
+@@ -1528,12 +1546,12 @@
+ 	while (!platform_timeout_is_expired(&timeout) && reason == TARGET_HALT_RUNNING)
+ 		reason = target_halt_poll(target, NULL);
+-	if (reason != TARGET_HALT_REQUEST) {
+-		DEBUG_ERROR("Failed to halt the core\n");
+-		/* This function tried to halt the target but ultimately was not successful. */
+-		return false;
+-	}
+-
+-	/* Return true as this function successfully halted the target. */
+-	return true;
++	if (reason == TARGET_HALT_RUNNING) {
++		raise_exception(EXCEPTION_TIMEOUT, "Timed out halting target");
++	}
++	if (reason == TARGET_HALT_ERROR) {
++		raise_exception(EXCEPTION_ERROR, "Lost target while halting");
++	}
++	/* A concurrent breakpoint belongs to GDB. Leave that core stopped. */
++	return reason == TARGET_HALT_REQUEST;
+ }
+ 
+--- a/src/target/cortexa_armv8.c
++++ b/src/target/cortexa_armv8.c
+@@ -590,5 +590,7 @@
+ 					breakwatch->type != TARGET_WATCH_ACCESS)
+ 					continue;
+-				*watch = breakwatch->addr;
++				if (watch != NULL) {
++					*watch = breakwatch->addr;
++				}
+ 				break;
+ 			}
+@@ -771,12 +773,30 @@
+ }
+ 
++/* Poll live EDSCR. A stale completion bit cannot acknowledge a new transfer. */
++static void cortexa_armv8_wait_edscr(target_s *const target, const uint32_t mask, const uint32_t expected)
++{
++	cortexa_armv8_priv_s *const priv = target->priv;
++	platform_timeout_s timeout = {0};
++	platform_timeout_set(&timeout, 250U);
++	while (true) {
++		if (priv->base.ap->dp->fault != 0U) {
++			raise_exception(EXCEPTION_ERROR, "Failed DCC access");
++		}
++		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++		if (priv->base.ap->dp->fault != 0U) {
++			raise_exception(EXCEPTION_ERROR, "Failed reading EDSCR");
++		}
++		if ((priv->edscr & mask) == expected) {
++			return;
++		}
++		if (platform_timeout_is_expired(&timeout)) {
++			raise_exception(EXCEPTION_TIMEOUT, "EDSCR wait timed out");
++		}
++	}
++}
++
+ static void cortexa_armv8_dcc_write64(target_s *const target, const uint64_t value)
+ {
+-	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
+-
+-	/* Poll for empty data */
+-	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+-	while (priv->edscr & CORTEXA_DBG_EDSCR_RX_FULL)
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	cortexa_armv8_wait_edscr(target, CORTEXA_DBG_EDSCR_RX_FULL, 0U);
+ 
+ 	/* In case of 64-bit, we need to read RX and then TX (yes, that's not a typo here) */
+@@ -785,31 +805,20 @@
+ 
+ 	/* Poll for the data to become ready in the DCC */
+-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_RX_FULL))
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	cortexa_armv8_wait_edscr(target, CORTEXA_DBG_EDSCR_RX_FULL, CORTEXA_DBG_EDSCR_RX_FULL);
+ }
+ 
+ static void cortexa_armv8_dcc_write32(target_s *const target, const uint32_t value)
+ {
+-	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
+-
+-	/* Poll for empty data */
+-	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+-	while (priv->edscr & CORTEXA_DBG_EDSCR_RX_FULL)
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	cortexa_armv8_wait_edscr(target, CORTEXA_DBG_EDSCR_RX_FULL, 0U);
+ 
+ 	cortex_dbg_write32(target, CORTEXA_DBG_DTRRX_EL0, value);
+ 
+ 	/* Poll for the data to become ready in the DCC */
+-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_RX_FULL))
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	cortexa_armv8_wait_edscr(target, CORTEXA_DBG_EDSCR_RX_FULL, CORTEXA_DBG_EDSCR_RX_FULL);
+ }
+ 
+ static void cortexa_armv8_dcc_read64(target_s *target, uint64_t *const value)
+ {
+-	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
+-
+-	/* In case of no data, we wait */
+-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_TX_FULL))
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	cortexa_armv8_wait_edscr(target, CORTEXA_DBG_EDSCR_TX_FULL, CORTEXA_DBG_EDSCR_TX_FULL);
+ 
+ 	/* In case of 64-bit, we need to read TX and then RX (yes, that's not a typo here) */
+@@ -822,10 +831,5 @@
+ static void cortexa_armv8_dcc_read32(target_s *const target, uint32_t *const value)
+ {
+-	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
+-
+-	/* In case of no data, we wait */
+-	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_TX_FULL))
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	cortexa_armv8_wait_edscr(target, CORTEXA_DBG_EDSCR_TX_FULL, CORTEXA_DBG_EDSCR_TX_FULL);
+ 
+ 	*value = cortex_dbg_read32(target, CORTEXA_DBG_DTRTX_EL0);
+@@ -834,14 +838,6 @@
+ static bool cortexa_armv8_run_insn(target_s *const target, const uint32_t insn)
+ {
+-	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
+ 	cortex_dbg_write32(target, CORTEXA_DBG_EDITR, insn);
+-
+-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_ITE))
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+-
+-	/* Poll for the operation to be complete */
+-	priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
+-	while (!(priv->edscr & CORTEXA_DBG_EDSCR_ITE))
+-		priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++	cortexa_armv8_wait_edscr(target, CORTEXA_DBG_EDSCR_ITE, CORTEXA_DBG_EDSCR_ITE);
+ 
+ 	/* Check possible execution failures */
+@@ -1262,12 +1258,12 @@
+ 	while (!platform_timeout_is_expired(&timeout) && reason == TARGET_HALT_RUNNING)
+ 		reason = target_halt_poll(target, NULL);
+-	if (reason != TARGET_HALT_REQUEST) {
+-		DEBUG_ERROR("Failed to halt the core\n");
+-		/* This function tried to halt the target but ultimately was not successful. */
+-		return false;
+-	}
+-
+-	/* Return true as this function successfully halted the target. */
+-	return true;
++	if (reason == TARGET_HALT_RUNNING) {
++		raise_exception(EXCEPTION_TIMEOUT, "Timed out halting target");
++	}
++	if (reason == TARGET_HALT_ERROR) {
++		raise_exception(EXCEPTION_ERROR, "Lost target while halting");
++	}
++	/* A concurrent breakpoint belongs to GDB. Leave that core stopped. */
++	return reason == TARGET_HALT_REQUEST;
+ }
+ 
+@@ -1326,9 +1322,10 @@
+ 
+ /* Fast path for cortexa_armv8_mem_read(). */
+-static inline void cortexa_armv8_core_mem_read32(
+-	target_s *const target, uint32_t *const dst, const target_addr64_t src, const size_t n)
+-{
+-	if (n == 0)
+-		return;
++static inline bool cortexa_armv8_core_mem_read32(
++	target_s *const target, uint8_t *const dst, const target_addr64_t src, const size_t n)
++{
++    if (n == 0U) {
++        return true;
++    }
+ 
+ 	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
+@@ -1356,5 +1353,5 @@
+ 	/* 2. Loop n-1 times and read all values except last one */
+ 	for (size_t i = 0; i < n - 1; i++)
+-		dst[i] = cortex_dbg_read32(target, CORTEXA_DBG_DTRTX_EL0);
++		write_le4(dst, i * 4U, cortex_dbg_read32(target, CORTEXA_DBG_DTRTX_EL0));
+ 
+ 	/* 3.a Clear memory access mode */
+@@ -1363,7 +1360,9 @@
+ 
+ 	/* 3.b Read the last value */
+-	dst[n - 1] = cortex_dbg_read32(target, CORTEXA_DBG_DTRTX_EL0);
+-
+-	/* We defer 3.c to the caller of this function */
++	write_le4(dst, (n - 1U) * 4U, cortex_dbg_read32(target, CORTEXA_DBG_DTRTX_EL0));
++
++    /* The dummy instruction's status predates every load in the MA burst. */
++    priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++    return (priv->edscr & CORTEXA_DBG_EDSCR_ERR) == 0U;
+ }
+ 
+@@ -1404,7 +1403,10 @@
+ 
+ 	/* Use the fast path to read as much as possible before doing a slow path fixup at the end */
+-	cortexa_armv8_core_mem_read32(target, (uint32_t *)(dst + offset), src, (dst_size - offset) >> 2U);
++    if (!cortexa_armv8_core_mem_read32(target, dst + offset, src, (dst_size - offset) >> 2U)) {
++        return;
++    }
+ 
+ 	const uint8_t remainder = (dst_size - offset) & 3U;
++	offset = dst_size - remainder;
+ 	/* If the remainder needs at least 2 more bytes read, do this first */
+ 	if (remainder & 2U) {
+@@ -1440,4 +1442,7 @@
+ 	target_s *const target, void *const dest, const target_addr64_t src, const size_t len)
+ {
++	if (len == 0U) {
++		return;
++	}
+ 	/* If system is not halted, halt temporarily within this function. */
+ 	const bool halted_in_function = cortexa_armv8_halt_and_wait(target);
+@@ -1477,9 +1482,10 @@
+ 
+ /* Fast path for cortexa_armv8_mem_write(). */
+-static inline void cortexa_armv8_core_mem_write32(
+-	target_s *const target, const target_addr64_t dst, const uint32_t *const src, const size_t n)
+-{
+-	if (n == 0)
+-		return;
++static inline bool cortexa_armv8_core_mem_write32(
++	target_s *const target, const target_addr64_t dst, const uint8_t *const src, const size_t n)
++{
++    if (n == 0U) {
++        return true;
++    }
+ 
+ 	cortexa_armv8_priv_s *const priv = (cortexa_armv8_priv_s *)target->priv;
+@@ -1504,5 +1510,5 @@
+ 	/* 2. Loop n times and write all values */
+ 	for (size_t i = 0; i < n; i++)
+-		cortex_dbg_write32(target, CORTEXA_DBG_DTRRX_EL0, src[i]);
++		cortex_dbg_write32(target, CORTEXA_DBG_DTRRX_EL0, read_le4(src, i * 4U));
+ 
+ 	/* 3.a Clear memory access mode */
+@@ -1510,9 +1516,11 @@
+ 	cortex_dbg_write32(target, CORTEXA_DBG_EDSCR, priv->edscr);
+ 
+-	/* We defer 3.b to the caller of this function */
++    /* The caller checks this status before a tail instruction can overwrite it. */
++    priv->edscr = cortex_dbg_read32(target, CORTEXA_DBG_EDSCR);
++    return (priv->edscr & CORTEXA_DBG_EDSCR_ERR) == 0U;
+ }
+ 
+ static void cortexa_armv8_core_mem_write(
+-	target_s *const target, target_addr_t dst, const uint8_t *const src, const size_t src_size)
++	target_s *const target, target_addr64_t dst, const uint8_t *const src, const size_t src_size)
+ {
+ 	if (src_size == 0)
+@@ -1540,7 +1548,10 @@
+ 
+ 	/* Use the fast path to write as much as possible before doing a slow path fixup at the end */
+-	cortexa_armv8_core_mem_write32(target, dst, (const uint32_t *)(src + offset), (src_size - offset) >> 2U);
++    if (!cortexa_armv8_core_mem_write32(target, dst, src + offset, (src_size - offset) >> 2U)) {
++        return;
++    }
+ 
+ 	const uint8_t remainder = (src_size - offset) & 3U;
++	offset = src_size - remainder;
+ 	/* If the remainder needs at least 2 more bytes write, do this first */
+ 	if (remainder & 2U) {
+@@ -1566,4 +1577,7 @@
+ 	target_s *const target, const target_addr64_t dest, const void *const src, const size_t len)
+ {
++	if (len == 0U) {
++		return;
++	}
+ 	/* If system is not halted, halt temporarily within this function. */
+ 	const bool halted_in_function = cortexa_armv8_halt_and_wait(target);
+--- a/src/target/target_flash.c
++++ b/src/target/target_flash.c
+@@ -41,4 +41,15 @@
+ static bool flash_done(target_flash_s *flash);
+ 
++/**
++ * \brief Check the entire request before the first reset, erase or write.
++ *
++ * \param[in] target Device with a registered flash map.
++ * \param[in] addr Start of the requested extent.
++ * \param[in] len Byte count, before rounding to erase blocks.
++ * \param[in] write True for programming, false for erase.
++ * \return True when every byte is backed by a usable region.
++ */
++static bool flash_range_valid(target_s *target, target_addr_t addr, size_t len, bool write);
++
+ target_flash_s *target_flash_for_addr(target_s *target, uint32_t addr)
+ {
+@@ -117,12 +128,9 @@
+ static bool flash_done(target_flash_s *flash)
+ {
+-	/* Check if we're already done */
+-	if (flash->operation == FLASH_OPERATION_NONE)
+-		return true;
+-
+-	bool result = true;
+-	/* Terminate flash operation */
+-	if (flash->done)
+-		result = flash->done(flash);
++    bool result = true;
++    /* A buffer can exist before prepare, or after prepare has failed. */
++    if ((flash->operation != FLASH_OPERATION_NONE) && (flash->done != NULL)) {
++        result = flash->done(flash);
++    }
+ 
+ 	/* Free the operation buffer */
+@@ -137,8 +145,57 @@
+ }
+ 
++static bool flash_range_valid(target_s *const target, target_addr_t addr, size_t len, const bool write)
++{
++    /* Buffer limits store the exclusive end in 32 bits. */
++    if ((!target) || (len == 0U) || (len > (UINT32_MAX - addr))) {
++        return false;
++    }
++    while (len != 0U) {
++        const target_flash_s *const flash = target_flash_for_addr(target, addr);
++        if ((!flash) || (flash->length > (UINT32_MAX - flash->start))) {
++            return false;
++        }
++        if (write) {
++            if ((!flash->write) || (flash->writesize == 0U) || (flash->writebufsize < flash->writesize) ||
++                ((flash->writebufsize % flash->writesize) != 0U)) {
++                return false;
++            }
++        } else if ((!flash->erase) || (flash->blocksize == 0U) || ((flash->length % flash->blocksize) != 0U)) {
++            return false;
++        }
++        const size_t count = MIN(len, flash->length - (addr - flash->start));
++        addr += count;
++        len -= count;
++    }
++    return true;
++}
++
++bool target_flash_abort(target_s *const target)
++{
++    if ((!target) || (!target->flash_mode)) {
++        return true;
++    }
++    bool result = true;
++    for (target_flash_s *flash = target->flash; flash; flash = flash->next) {
++        result &= flash_done(flash);
++    }
++    result &= target_exit_flash_mode(target);
++    return result;
++}
++
+ bool target_flash_erase(target_s *target, target_addr_t addr, size_t len)
+ {
+-	if (!target_enter_flash_mode(target))
+-		return false;
++    if (!flash_range_valid(target, addr, len, false)) {
++        return false;
++    }
++    /* Erasing after a buffered write would silently discard or later replay bytes. */
++    for (target_flash_s *flash = target->flash; flash; flash = flash->next) {
++        if (flash->buf) {
++            return false;
++        }
++    }
++    if (!target_enter_flash_mode(target)) {
++        return false;
++    }
+ 
+ 	target_flash_s *active_flash = target_flash_for_addr(target, addr);
+@@ -156,10 +213,12 @@
+ 		/* Terminate flash operations if we're not in the same target flash */
+ 		if (flash != active_flash) {
+-			result &= flash_done(active_flash);
++            if (!flash_done(active_flash)) {
++                return false;
++            }
+ 			active_flash = flash;
+ 		}
+ 
+ 		/* Align the start address to the erase block size */
+-		const target_addr_t local_start_addr = addr & ~(flash->blocksize - 1U);
++        const target_addr_t local_start_addr = addr - ((addr - flash->start) % flash->blocksize);
+ 
+ 		/* Check if we can use mass erase, i.e. if the erase range covers the entire flash address space */
+@@ -247,5 +306,5 @@
+ 	}
+ 
+-	target_exit_flash_mode(target);
++    result &= target_exit_flash_mode(target);
+ 	return result;
+ }
+@@ -272,8 +331,12 @@
+ 		/* Write buffer to flash */
+ 
+-		if (!flash_prepare(flash, FLASH_OPERATION_WRITE))
+-			return false;
+-
+-		const target_addr_t aligned_addr = flash->buf_addr_low & ~(flash->writesize - 1U);
++        if (!flash_prepare(flash, FLASH_OPERATION_WRITE)) {
++            /* Release even if the driver never entered write mode. */
++            flash_done(flash);
++            return false;
++        }
++
++        const uint32_t low = flash->buf_addr_low;
++        const target_addr_t aligned_addr = low - ((low - flash->buf_addr_base) % flash->writesize);
+ 		const uint8_t *src = flash->buf + (aligned_addr - flash->buf_addr_base);
+ 		const uint32_t length = flash->buf_addr_high - aligned_addr;
+@@ -282,5 +345,8 @@
+ 			DEBUG_TARGET("%s: %08" PRIx32 "+%" PRIu32 "\n", "target_flash_write", (uint32_t)(aligned_addr + offset),
+ 				(uint32_t)flash->writesize);
+-			result &= flash->write(flash, aligned_addr + offset, src + offset, flash->writesize);
++            if (!flash->write(flash, aligned_addr + offset, src + offset, flash->writesize)) {
++                result = false;
++                break;
++            }
+ 		}
+ 
+@@ -295,11 +361,14 @@
+ static bool flash_buffered_write(target_flash_s *flash, target_addr_t dest, const uint8_t *src, size_t len)
+ {
+-	bool result = true; /* Catch false returns with &= */
+ 	while (len) {
+-		const target_addr_t base_addr = dest & ~(flash->writebufsize - 1U);
++        /* ispCLOCK writes 21-byte units. Neither the unit nor the buffer is a power of two. */
++        const size_t offset = (dest - flash->start) % flash->writebufsize;
++        const target_addr_t base_addr = dest - offset;
+ 
+ 		/* Check for base address change */
+ 		if (base_addr != flash->buf_addr_base) {
+-			result &= flash_buffered_flush(flash);
++            if (!flash_buffered_flush(flash)) {
++                return false;
++            }
+ 
+ 			/* Setup buffer */
+@@ -308,5 +377,4 @@
+ 		}
+ 
+-		const size_t offset = dest % flash->writebufsize;
+ 		const size_t local_len = MIN(flash->writebufsize - offset, len);
+ 
+@@ -322,11 +390,12 @@
+ 		len -= local_len;
+ 	}
+-	return result;
++    return true;
+ }
+ 
+ bool target_flash_write(target_s *target, target_addr_t dest, const void *src, size_t len)
+ {
+-	if (!target_enter_flash_mode(target))
+-		return false;
++    if ((!src) || (!flash_range_valid(target, dest, len, true)) || (!target_enter_flash_mode(target))) {
++        return false;
++    }
+ 
+ 	bool result = true; /* Catch false returns with &= */
+@@ -355,10 +424,7 @@
+ 			active_flash = flash;
+ 		}
+-		if (!flash->buf)
+-			result &= flash_buffer_alloc(flash);
+-
+-		/* Early exit if any of the flushing and cleanup steps above failed */
+-		if (!result)
+-			return false;
++        if ((!result) || ((flash->buf == NULL) && (!flash_buffer_alloc(flash)))) {
++            return false;
++        }
+ 
+ 		const target_addr_t local_end_addr = MIN(dest + len, flash->start + flash->length);
+@@ -385,9 +451,11 @@
+ 	bool result = true; /* Catch false returns with &= */
+ 	for (target_flash_s *flash = target->flash; flash; flash = flash->next) {
+-		result &= flash_buffered_flush(flash);
++        if (result) {
++            result = flash_buffered_flush(flash);
++        }
+ 		result &= flash_done(flash);
+ 	}
+ 
+-	target_exit_flash_mode(target);
+-	return result;
+-}
++    result &= target_exit_flash_mode(target);
++	return result;
++}
+--- a/src/target/adiv6.c
++++ b/src/target/adiv6.c
+@@ -269,4 +269,32 @@
+ }
+ 
++/**
++ * \brief Release the discovery reference even on a transport exception.
++ *
++ * \param[in,out] ap AP owned by the enumerator until this call returns or unwinds.
++ */
++static void adiv6_probe_and_release_ap(adiv5_access_port_s *const ap)
++{
++    /* Keep setjmp out of the recursive ROM table walk. */
++    TRY (EXCEPTION_ALL) {
++#if defined(CONFIG_RISCV)
++        if ((ap->designer_code == JEP106_MANUFACTURER_RASPBERRY) && (ap->partno == ID_RP2350) && (ap->base == 0U)) {
++            riscv_adi_dtm_handler(ap);
++        } else
++#endif
++        {
++            adi_ap_component_probe(ap, ap->base, 1U, 0U);
++        }
++        adi_ap_resume_cores(ap);
++    }
++    CATCH () {
++    default:
++        adiv5_ap_unref(ap);
++        raise_exception(exception_frame.type, exception_frame.msg);
++        return;
++    }
++    adiv5_ap_unref(ap);
++}
++
+ static bool adiv6_component_probe(adiv5_debug_port_s *const dp, const target_addr64_t base_address,
+ 	const uint32_t entry_number, const uint16_t rom_designer_code, const uint16_t rom_part_number)
+@@ -341,18 +369,5 @@
+ 				ap->base.partno = rom_part_number;
+ 
+-#ifdef CONFIG_RISCV
+-				/* Special-cases for RISC-V parts using ADI as a DTM */
+-				if (rom_designer_code == JEP106_MANUFACTURER_RASPBERRY && rom_part_number == ID_RP2350 &&
+-					ap->base.base == 0U) {
+-					/* Dispatch to the RISC-V ADI DTM handler */
+-					riscv_adi_dtm_handler(&ap->base);
+-				} else
+-#endif
+-					/* Now we can use it, see what's on it and try to create debug targets */
+-					adi_ap_component_probe(&ap->base, ap->base.base, 1U, 0U);
+-				/* Having completed discovery on this AP, try to resume any halted cores */
+-				adi_ap_resume_cores(&ap->base);
+-				/* Then clean up so we don't leave an AP floating about if no (usable) cores were found */
+-				adiv5_ap_unref(&ap->base);
++                adiv6_probe_and_release_ap(&ap->base);
+ 				break;
+ 			}
+--- a/src/target/imxrt.c
++++ b/src/target/imxrt.c
+@@ -278,5 +278,5 @@
+ 		/* Try to detect the Flash that should be attached */
+ 		imxrt_enter_flash_mode(target);
+-		spi_flash_id_s flash_id;
++        spi_flash_id_s flash_id = {0};
+ 		imxrt_spi_read(target, SPI_FLASH_CMD_READ_JEDEC_ID, 0, &flash_id, sizeof(flash_id));
+ 
+@@ -285,5 +285,6 @@
+ 
+ 		/* If we read out valid Flash information, set up a region for it */
+-		if (flash_id.manufacturer != 0xffU && flash_id.type != 0xffU && flash_id.capacity != 0xffU) {
++        if ((flash_id.manufacturer != 0xffU) && (flash_id.type != 0xffU) &&
++            (flash_id.capacity >= 12U) && (flash_id.capacity < 32U)) {
+ 			const uint32_t capacity = 1U << flash_id.capacity;
+ 			DEBUG_INFO("SPI Flash: mfr = %02x, type = %02x, capacity = %08" PRIx32 "\n", flash_id.manufacturer,
+--- a/src/target/lattice_ecp5.c
++++ b/src/target/lattice_ecp5.c
+@@ -293,4 +293,11 @@
+ static bool ecp5_check_error(target_s *target);
+ static void ecp5_reset(target_s *target);
++/**
++ * \brief Bound the time spent polling a busy FPGA or a disconnected TDO.
++ *
++ * \param[in] dev_index Device number in the JTAG chain.
++ * \return False on timeout.
++ */
++static bool ecp5_wait_ready(uint8_t dev_index);
+ static bool ecp5_enter_flash(target_s *target);
+ static bool ecp5_exit_flash(target_s *target);
+@@ -312,14 +319,17 @@
+ void lattice_ecp5_handler(const uint8_t dev_index)
+ {
+-	target_s *target = target_new();
+-	target->driver = "Lattice";
+-	target->core = "ECP5";
+-	target->priv = calloc(1U, sizeof(ecp5_ctx_s));
+-
+-	if (!target->priv) {
+-		DEBUG_ERROR("calloc: failed in %s\n", __func__);
+-		return;
+-	}
+-
++    ecp5_ctx_s *const ctx = calloc(1U, sizeof(*ctx));
++    if (!ctx) {
++        return;
++    }
++    target_s *const target = target_new();
++    if (!target) {
++        free(ctx);
++        return;
++    }
++    target->driver = "Lattice";
++    target->core = "ECP5";
++    target->priv = ctx;
++    ctx->device_index = dev_index;
+ 	target->priv_free = free;
+ 	target->attach = ecp5_attach;
+@@ -353,7 +363,4 @@
+ 		}
+ 	}
+-
+-	ecp5_ctx_s *ctx = target->priv;
+-	ctx->device_index = dev_index;
+ }
+ 
+@@ -383,16 +390,21 @@
+ 	}
+ 
+-	ecp5_enter_flash(target);
++    if (target_flash_for_addr(target, ECP5_FLASH_BASE)) {
++        return true;
++    }
++    if (!ecp5_enter_flash(target)) {
++        return false;
++    }
+ 
+ 	// Create a synthetic flash object so we can shell out to `spi_flash_prepare` to enter transparent SPI mode
+-	target_flash_s flash;
+-	flash.t = target;
++    target_flash_s flash = {.t = target};
+ 	ecp5_spi_flash_prepare(&flash);
+ 
+-	spi_flash_id_s flash_id;
++    spi_flash_id_s flash_id = {0};
+ 	ecp5_spi_read(target, SPI_FLASH_CMD_READ_JEDEC_ID, 0U, &flash_id, sizeof(flash_id));
+ 
+ 	/* If we read out valid Flash information, set up a region for it */
+-	if (flash_id.manufacturer != 0xffU && flash_id.type != 0xffU && flash_id.capacity != 0xffU) {
++    if ((flash_id.manufacturer != 0xffU) && (flash_id.type != 0xffU) &&
++        (flash_id.capacity >= 12U) && (flash_id.capacity < 32U)) {
+ 		const uint32_t capacity = 1U << flash_id.capacity;
+ 		DEBUG_INFO("SPI Flash: mfr = %02" PRIx8 ", type = %02" PRIx8 ", capacity = %08" PRIx32 "\n",
+@@ -400,7 +412,8 @@
+ 		spi_flash_s *const spi_flash =
+ 			bmp_spi_add_flash(target, ECP5_FLASH_BASE, capacity, ecp5_spi_read, ecp5_spi_write, ecp5_spi_run_command);
+-		target_flash_s *const target_flash = &spi_flash->flash;
+-		target_flash->prepare = ecp5_spi_flash_prepare;
+-		target_flash->done = ecp5_spi_flash_done;
++        if (spi_flash) {
++            spi_flash->flash.prepare = ecp5_spi_flash_prepare;
++            spi_flash->flash.done = ecp5_spi_flash_done;
++        }
+ 	} else
+ 		DEBUG_INFO("Flash identification failed\n");
+@@ -429,4 +442,17 @@
+ 			flash->done(flash);
+ 	}
++}
++
++static bool ecp5_wait_ready(const uint8_t dev_index)
++{
++    platform_timeout_s deadline = {0};
++    platform_timeout_set(&deadline, 10000U);
++    while (ECP5_STATUS_BUSY(ecp5_read32(dev_index, CMD_LSC_READ_STATUS))) {
++        if (platform_timeout_is_expired(&deadline)) {
++            return false;
++        }
++        platform_delay(100U);
++    }
++    return true;
+ }
+ 
+@@ -447,6 +473,7 @@
+ 
+ 	// Wait for the configuration to be erased
+-	while (ECP5_STATUS_BUSY(ecp5_read32(dev_index, CMD_LSC_READ_STATUS)))
+-		platform_delay(100U);
++    if (!ecp5_wait_ready(dev_index)) {
++        return false;
++    }
+ 
+ 	return true;
+@@ -678,6 +705,7 @@
+ 
+ 	// Wait for the configuration to be erased
+-	while (ECP5_STATUS_BUSY(ecp5_read32(dev_index, CMD_LSC_READ_STATUS)))
+-		platform_delay(100U);
++    if (!ecp5_wait_ready(dev_index)) {
++        return false;
++    }
+ 
+ 	// Reset the configuration CRC SRAM
+--- a/src/target/lattice_isp_clock.c
++++ b/src/target/lattice_isp_clock.c
+@@ -62,7 +62,15 @@
+ 
+ typedef struct isp_clock {
+-	uint8_t dev_index;
++    uint8_t dev_index;
++    bool read_error;
+ } isp_clock_s;
+ 
++/**
++ * \brief Consume a rejected NVM read on the target API's error path.
++ *
++ * \param[in,out] target Connected clock device.
++ * \return True for an out-of-range request.
++ */
++static bool isp_clock_check_error(target_s *target);
+ static void isp_clock_mem_read(target_s *target, void *dest, target_addr64_t src, size_t len);
+ 
+@@ -102,13 +110,16 @@
+ void lattice_isp_clock_handler(const uint8_t dev_index)
+ {
+-	target_s *target = target_new();
+-	target->driver = "Lattice";
+-	target->core = "ispCLOCK";
+-
+-	isp_clock_s *priv = calloc(1, sizeof(*priv));
+-	if (!priv) { /* calloc failed: heap exhaustion */
+-		DEBUG_ERROR("calloc: failed in %s\n", __func__);
+-		return;
+-	}
++    isp_clock_s *const priv = calloc(1U, sizeof(*priv));
++    if (!priv) {
++        return;
++    }
++    target_s *const target = target_new();
++    if (!target) {
++        free(priv);
++        return;
++    }
++    target->driver = "Lattice";
++    target->core = "ispCLOCK";
++    target->check_error = isp_clock_check_error;
+ 	priv->dev_index = dev_index;
+ 	target->priv = priv;
+@@ -121,45 +132,43 @@
+ }
+ 
++static bool isp_clock_check_error(target_s *const target)
++{
++    isp_clock_s *const priv = target->priv;
++    const bool error = priv->read_error;
++    priv->read_error = false;
++    return error;
++}
++
+ static void isp_clock_mem_read(target_s *const target, void *const dest, const target_addr64_t src, const size_t length)
+ {
+-	const isp_clock_s *const priv = (isp_clock_s *)target->priv;
+-	const uint8_t dev_index = priv->dev_index;
+-
+-	/* Set up the address to which we want to program data */
+-	uint8_t address[2] = {0};
+-	write_le2(address, 0U, src);
+-	jtag_dev_write_ir(dev_index, IR_ADDRESS_SHIFT);
+-	jtag_dev_shift_dr(dev_index, NULL, address, 10U);
+-
+-	/* Setup for programming, auto-incrementing the EEPROM address */
+-	jtag_dev_write_ir(dev_index, IR_READ_INCR);
+-
+-	/* Ensure that the destination buffer is clean */
+-	memset(dest, 0U, length);
+-
+-	/* Byte access pointer to the destination data buffer */
+-	uint8_t *const buffer = (uint8_t *)dest;
+-	/* Loop through the data to read 42 bits at a time */
+-	for (size_t bit_offset = 0U; bit_offset < length * 8U; bit_offset += 42U) {
+-		/* Buffer for the 5.25 bytes of data needed per read instruction */
+-		uint8_t data[6] = {0};
+-		/* Read the 42 bits for this address from the device */
+-		jtag_dev_shift_dr(dev_index, data, NULL, 42U);
+-
+-		/* Copy out the next 42 bits of data from the buffer */
+-		for (size_t buffer_offset = 0U; buffer_offset < 42U; ++buffer_offset) {
+-			/* Convert the position into a bit and byte index into the intermediary buffer */
+-			const size_t data_bit = buffer_offset & 7U;
+-			const size_t data_byte = buffer_offset >> 3U;
+-			/* Extract the value */
+-			const bool value = ((data[data_byte] >> data_bit) & 1U) != 0U;
+-			/* Convert the position into a bit and byte index from the destination data buffer */
+-			const size_t offset = bit_offset + buffer_offset;
+-			const size_t dest_bit = offset & 7U;
+-			const size_t dest_byte = offset >> 3U;
+-
+-			buffer[dest_byte] |= (uint8_t)value << dest_bit;
+-		}
+-	}
++    isp_clock_s *const priv = target->priv;
++    if ((src > ISP_CLOCK_NVM_SIZE) || (length > (ISP_CLOCK_NVM_SIZE - src))) {
++        priv->read_error = true;
++        return;
++    }
++    if (length == 0U) {
++        return;
++    }
++
++    /* The address register counts 42-bit columns. A byte range may begin inside one. */
++    const uint32_t bit = (uint32_t)src * 8U;
++    uint8_t address[2] = {0};
++    write_le2(address, 0U, bit / 42U);
++    jtag_dev_write_ir(priv->dev_index, IR_ADDRESS_SHIFT);
++    jtag_dev_shift_dr(priv->dev_index, NULL, address, 10U);
++    jtag_dev_write_ir(priv->dev_index, IR_READ_INCR);
++
++    uint8_t *const buffer = dest;
++    memset(buffer, 0, length);
++    size_t skip = bit % 42U;
++    for (size_t offset = 0U; offset < (length * 8U); skip = 0U) {
++        uint8_t data[6] = {0};
++        jtag_dev_shift_dr(priv->dev_index, data, NULL, 42U);
++        for (size_t i = skip; (i < 42U) && (offset < (length * 8U)); ++i, ++offset) {
++            /* Reverse the packing in isp_clock_flash_write. */
++            const uint8_t value = (data[i >> 3U] >> (i & 7U)) & 1U;
++            buffer[offset >> 3U] |= value << (7U - (offset & 7U));
++        }
++    }
+ }
+ 
+@@ -196,5 +205,5 @@
+ 	if (flash->operation == FLASH_OPERATION_WRITE) {
+ 		const uint32_t freq = platform_max_frequency_get();
+-		const uint32_t cycles = (freq * 50U) / 1000U;
++        const uint32_t cycles = (uint32_t)(((uint64_t)freq * 50U) / 1000U);
+ 
+ 		jtag_dev_write_ir(priv->dev_index, IR_PROGRAM_DONE);
+@@ -220,5 +229,5 @@
+ 	jtag_dev_write_ir(dev_index, IR_BULK_ERASE);
+ 
+-	uint32_t cycles = (freq * 200U) / 1000U;
++    uint32_t cycles = (uint32_t)(((uint64_t)freq * 200U) / 1000U);
+ 	for (uint32_t cycle = 0U; cycle < cycles; cycle += 128U)
+ 		jtag_proc.jtagtap_cycle(false, false, MIN(128U, cycles - cycle));
+@@ -227,5 +236,5 @@
+ 	jtag_dev_write_ir(dev_index, IR_DISCHARGE);
+ 
+-	cycles = (freq * 10U) / 1000U;
++    cycles = (uint32_t)(((uint64_t)freq * 10U) / 1000U);
+ 	for (uint32_t cycle = 0U; cycle < cycles; cycle += 128U)
+ 		jtag_proc.jtagtap_cycle(false, false, MIN(128U, cycles - cycle));
+@@ -237,8 +246,10 @@
+ 	target_flash_s *const flash, const target_addr_t dest, const void *const buffer, const size_t length)
+ {
+-	(void)dest;
+-	const target_s *const target = flash->t;
+-	const isp_clock_s *const priv = (isp_clock_s *)target->priv;
+-	const uint8_t dev_index = priv->dev_index;
++    const isp_clock_s *const priv = flash->t->priv;
++    const uint8_t dev_index = priv->dev_index;
++    uint8_t address[2] = {0};
++    write_le2(address, 0U, (dest * 8U) / 42U);
++    jtag_dev_write_ir(dev_index, IR_ADDRESS_SHIFT);
++    jtag_dev_shift_dr(dev_index, NULL, address, 10U);
+ 
+ 	/* Setup for programming, auto-incrementing the EEPROM address */
+@@ -247,5 +258,5 @@
+ 	/* Calculate the programming delay in cycles */
+ 	const uint32_t freq = platform_max_frequency_get();
+-	const uint32_t cycles = (freq * 40U) / 1000U;
++    const uint32_t cycles = (uint32_t)(((uint64_t)freq * 40U) / 1000U);
+ 
+ 	/* Byte access pointer to the source data buffer */
+--- a/src/target/lpc43xx.c
++++ b/src/target/lpc43xx.c
+@@ -418,4 +418,9 @@
+ 	 * Flash linked-list in the target structure, so this becomes t->flash.
+ 	 */
++    if (!flash->flash_high) {
++        priv->flash = NULL;
++        free(flash);
++        return;
++    }
+ 	memcpy(&flash->flash_low, flash->flash_high, sizeof(spi_flash_s));
+ 	target_flash_s *const flash_low = &flash->flash_low.flash;
+@@ -677,9 +682,10 @@
+ 
+ 	lpc43x0_enter_flash_mode(target);
+-	spi_flash_id_s flash_id;
++    spi_flash_id_s flash_id = {0};
+ 	lpc43x0_spi_read(target, SPI_FLASH_CMD_READ_JEDEC_ID, 0, &flash_id, sizeof(flash_id));
+ 
+ 	/* If we read out valid Flash information, set up a region for it */
+-	if (flash_id.manufacturer != 0xffU && flash_id.type != 0xffU && flash_id.capacity != 0xffU) {
++    if ((flash_id.manufacturer != 0xffU) && (flash_id.type != 0xffU) &&
++        (flash_id.capacity >= 12U) && (flash_id.capacity < 32U)) {
+ 		const uint32_t capacity = 1U << flash_id.capacity;
+ 		DEBUG_INFO("SPI Flash: mfr = %02x, type = %02x, capacity = %08" PRIx32 "\n", flash_id.manufacturer,
+--- a/src/target/onboard_flash.c
++++ b/src/target/onboard_flash.c
+@@ -142,8 +142,9 @@
+ 	DEBUG_INFO(
+ 		"Found Flash chip w/ ID: 0x%02x 0x%02x 0x%02x\n", flash_id.manufacturer, flash_id.type, flash_id.capacity);
+-	/* Otherwise add it to the providied target */
+-	bmp_spi_add_flash(
+-		target, 0U, 1U << flash_id.capacity, onboard_spi_read, onboard_spi_write, onboard_spi_run_command);
+-	return true;
++    if ((flash_id.capacity < 12U) || (flash_id.capacity >= 32U)) {
++        return false;
++    }
++    return bmp_spi_add_flash(target, 0U, 1U << flash_id.capacity, onboard_spi_read, onboard_spi_write,
++        onboard_spi_run_command) != NULL;
+ }
+ 
+@@ -162,6 +163,8 @@
+ 	/* Try to create a new target to use for the internal Flash */
+ 	target_s *target = target_new();
+-	if (!target)
+-		return false;
++    if (!target) {
++        free(priv);
++        return false;
++    }
+ 
+ 	/* Start setting up the target structure with core information */
+--- a/src/target/rp2040.c
++++ b/src/target/rp2040.c
+@@ -54,4 +54,5 @@
+ #include "spi.h"
+ #include "sfdp.h"
++#include "exception.h"
+ 
+ #define RP_MAX_TABLE_SIZE        0x80U
+@@ -214,5 +215,7 @@
+ 	spi_flash_s *const flash = bmp_spi_add_flash(
+ 		target, RP_XIP_FLASH_BASE, rp_get_flash_length(target), rp_spi_read, NULL, rp_spi_run_command);
+-	flash->flash.write = rp_flash_write;
++    if (flash) {
++        flash->flash.write = rp_flash_write;
++    }
+ 
+ 	rp_spi_restore(target);
+@@ -281,12 +284,17 @@
+ 	/* We have to do a 32-bit read here but the pointer contained is only 16-bit. */
+ 	const uint16_t table_offset = target_mem32_read32(target, RP_BOOTROM_FUNC_TABLE_ADDR) & 0x0000ffffU;
+-	uint16_t table[RP_MAX_TABLE_SIZE];
+-	if (target_mem32_read(target, table, table_offset, RP_MAX_TABLE_SIZE))
+-		return false;
++    uint16_t table[RP_MAX_TABLE_SIZE] = {0};
++    if ((table_offset == 0U) || (table_offset > (RP_BOOTROM_SIZE - sizeof(table))) ||
++        (target_mem32_read(target, table, table_offset, sizeof(table)))) {
++        return false;
++    }
+ 
+ 	for (size_t i = 0; i < RP_MAX_TABLE_SIZE; i += 2U) {
+ 		const uint16_t tag = table[i];
+ 		const uint16_t addr = table[i + 1U];
+-		if (tag == RP_BOOTROM_FUNC_TABLE_TAG('U', 'B')) {
++        if (tag == 0U) {
++            break;
++        }
++        if ((tag == RP_BOOTROM_FUNC_TABLE_TAG('U', 'B')) && (addr != 0U) && (addr < RP_BOOTROM_SIZE)) {
+ 			priv->rom_reset_usb_boot = addr;
+ 			return true;
+@@ -334,5 +342,9 @@
+ 	rp_spi_config(target);
+ 	/* Preload the SPI Flash write stub */
+-	return target_mem32_write(target, RP_SRAM_BASE, rp_flash_write_stub, sizeof(rp_flash_write_stub)) == 0;
++    if (target_mem32_write(target, RP_SRAM_BASE, rp_flash_write_stub, sizeof(rp_flash_write_stub))) {
++        rp_flash_resume(target);
++        return false;
++    }
++    return true;
+ }
+ 
+@@ -345,6 +357,5 @@
+ 	rp_flash_flush_cache(target);
+ 	rp_flash_enter_xip(target);
+-	target_mem32_write32(target, CORTEXM_AIRCR, CORTEXM_AIRCR_VECTKEY | CORTEXM_AIRCR_SYSRESETREQ);
+-	return true;
++    return !target_mem32_write32(target, CORTEXM_AIRCR, CORTEXM_AIRCR_VECTKEY | CORTEXM_AIRCR_SYSRESETREQ);
+ }
+ 
+@@ -450,7 +461,13 @@
+ 	target_mem32_write32(
+ 		target, RP_RESETS_RESET | RP_REG_ACCESS_WRITE_ATOMIC_BITCLR, io_pads_bits); // Then deassert them
+-	uint32_t reset_done = 0;
+-	while ((reset_done & io_pads_bits) != io_pads_bits) // Wait until the reset done signals for both come good
+-		reset_done = target_mem32_read32(target, RP_RESETS_RESET_DONE);
++    platform_timeout_s deadline = {0};
++    platform_timeout_set(&deadline, 1000U);
++    uint32_t reset_done = 0U;
++    while ((reset_done & io_pads_bits) != io_pads_bits) {
++        if ((target_mem32_read(target, &reset_done, RP_RESETS_RESET_DONE, sizeof(reset_done))) ||
++            (platform_timeout_is_expired(&deadline))) {
++            raise_exception(EXCEPTION_TIMEOUT, "RP2040 QSPI reset failed");
++        }
++    }
+ 
+ 	// Then mux XIP block onto internal QSPI flash pads
+@@ -511,5 +528,11 @@
+ 	size_t tx_count = 0;
+ 	size_t rx_count = 0;
+-	while (tx_count < count || rx_count < count || rx_skip) {
++    platform_timeout_s deadline = {0};
++    platform_timeout_set(&deadline, 1000U);
++    while ((tx_count < count) || (rx_count < count) || rx_skip) {
++        if (platform_timeout_is_expired(&deadline)) {
++            rp_spi_chip_select(target, RP_GPIO_QSPI_CS_DRIVE_HIGH);
++            raise_exception(EXCEPTION_TIMEOUT, "RP2040 SSI transfer timed out");
++        }
+ 		// NB order of reads, for pessimism rather than optimism
+ 		const uint32_t tx_level = target_mem32_read32(target, RP_SSI_TXFLR);
+@@ -533,6 +556,8 @@
+ 		}
+ 		// APB load costs 4 cycles, so only do it on idle loops (our budget is 48 cyc/byte)
+-		if (idle && rp_flash_was_aborted(target))
+-			break;
++        if ((idle) && (rp_flash_was_aborted(target))) {
++            rp_spi_chip_select(target, RP_GPIO_QSPI_CS_DRIVE_HIGH);
++            raise_exception(EXCEPTION_ERROR, "RP2040 SSI transfer aborted");
++        }
+ 	}
+ 	rp_spi_chip_select(target, RP_GPIO_QSPI_CS_DRIVE_HIGH);
+@@ -634,35 +659,28 @@
+ {
+ 	// Read the JEDEC ID and try to decode it
+-	spi_flash_id_s flash_id;
++    spi_flash_id_s flash_id = {0};
+ 	rp_spi_read(target, SPI_FLASH_CMD_READ_JEDEC_ID, 0, &flash_id, sizeof(flash_id));
+ 
+ 	DEBUG_INFO("Flash device ID: %02x %02x %02x\n", flash_id.manufacturer, flash_id.type, flash_id.capacity);
+-	if (flash_id.capacity >= 8U && flash_id.capacity <= 34U)
+-		return 1U << flash_id.capacity;
+-
+-	// Guess maximum flash size
+-	return RP2040_MAX_FLASH;
++    /* Never fabricate a 16 MiB map when neither JEDEC nor SFDP can identify the chip. */
++    return ((flash_id.capacity >= 12U) && (flash_id.capacity < 32U)) ? (1U << flash_id.capacity) : 0U;
+ }
+ 
+ static bool rp_cmd_erase_sector(target_s *const target, const int argc, const char **const argv)
+ {
+-	uint32_t start = target->flash->start;
+-	uint32_t length;
+-
+-	if (argc == 3) {
+-		start = strtoul(argv[1], NULL, 0);
+-		length = strtoul(argv[2], NULL, 0);
+-	} else if (argc == 2)
+-		length = strtoul(argv[1], NULL, 0);
+-	else
+-		return false;
+-
+-	target_flash_s *const flash = target->flash;
+-
+-	bool result = true; /* catch false returns with &= */
+-	result &= rp_flash_prepare(target);
+-	result &= flash->erase(flash, start, length);
+-	result &= rp_flash_resume(target);
+-	return result;
++    if ((!target->flash) || target->flash_mode || ((argc != 2) && (argc != 3))) {
++        return false;
++    }
++    uint32_t start = target->flash->start;
++    uint32_t length = 0U;
++    if (((argc == 3) && (!target_parse_u32(argv[1], &start))) ||
++        (!target_parse_u32(argv[argc - 1], &length))) {
++        return false;
++    }
++    if (!target_flash_erase(target, start, length)) {
++        target_flash_abort(target);
++        return false;
++    }
++    return target_flash_complete(target);
+ }
+ 
+--- a/src/target/rp2350.c
++++ b/src/target/rp2350.c
+@@ -41,4 +41,5 @@
+ #include "spi.h"
+ #include "sfdp.h"
++#include "exception.h"
+ 
+ #define RP2350_XIP_FLASH_BASE 0x10000000U
+@@ -118,5 +119,5 @@
+ #define RP2350_QMI_DIRECT_TX_MODE_SINGLE     (0x0 << 16U)
+ #define RP2350_QMI_DIRECT_TX_MODE_DUAL       (0x1 << 16U)
+-#define RP2350_QMI_DIRECT_TX_MODE_QUAD       (0x3 << 16U)
++#define RP2350_QMI_DIRECT_TX_MODE_QUAD       (0x2U << 16U)
+ #define RP2350_QMI_DIRECT_TX_DATA_8BIT       (0U << 18U)
+ #define RP2350_QMI_DIRECT_TX_DATA_16BIT      (1U << 18U)
+@@ -133,4 +134,13 @@
+ static bool rp2350_spi_prepare(target_s *target);
+ static void rp2350_spi_resume(target_s *target);
++/**
++ * \brief Wait for a QMI or reset register without blocking the debugger indefinitely.
++ *
++ * \param[in,out] target Connected RP2350.
++ * \param[in] reg Register address.
++ * \param[in] mask Bits required for the next operation.
++ * \param[in] value Expected masked value.
++ */
++static void rp2350_wait(target_s *target, target_addr_t reg, uint32_t mask, uint32_t value);
+ static void rp2350_spi_read(target_s *target, uint16_t command, target_addr32_t address, void *buffer, size_t length);
+ static void rp2350_spi_write(
+@@ -142,8 +152,9 @@
+ 	const bool mode_switched = rp2350_spi_prepare(target);
+ 	/* Try to detect the flash that should be attached */
+-	spi_flash_id_s flash_id;
++    spi_flash_id_s flash_id = {0};
+ 	rp2350_spi_read(target, SPI_FLASH_CMD_READ_JEDEC_ID, 0, &flash_id, sizeof(flash_id));
+ 	/* If we read out valid Flash information, set up a region for it */
+-	if (flash_id.manufacturer != 0xffU && flash_id.type != 0xffU && flash_id.capacity != 0xffU) {
++    if ((flash_id.manufacturer != 0xffU) && (flash_id.type != 0xffU) &&
++        (flash_id.capacity >= 12U) && (flash_id.capacity < 32U)) {
+ 		const uint32_t capacity = 1U << flash_id.capacity;
+ 		DEBUG_INFO("SPI Flash: mfr = %02x, type = %02x, capacity = %08" PRIx32 "\n", flash_id.manufacturer,
+@@ -212,13 +223,30 @@
+ }
+ 
++static void rp2350_wait(target_s *const target, const target_addr_t reg, const uint32_t mask, const uint32_t value)
++{
++    platform_timeout_s deadline = {0};
++    platform_timeout_set(&deadline, 1000U);
++    uint32_t status = 0U;
++    do {
++        if ((target_mem32_read(target, &status, reg, sizeof(status))) || (platform_timeout_is_expired(&deadline))) {
++            raise_exception(EXCEPTION_TIMEOUT, "RP2350 peripheral wait failed");
++        }
++    } while ((status & mask) != value);
++}
++
+ static void rp2350_spi_drain_fifos(target_s *const target, uint32_t status)
+ {
+-	while (!(status & (RP2350_QMI_DIRECT_CSR_RXEMPTY | RP2350_QMI_DIRECT_CSR_TXEMPTY)) ||
+-		(status & RP2350_QMI_DIRECT_CSR_BUSY)) {
+-		/* Read out the RX FIFO if that's not empty */
+-		if (!(status & RP2350_QMI_DIRECT_CSR_RXEMPTY))
+-			target_mem32_read16(target, RP2350_QMI_DIRECT_RX);
+-		status = target_mem32_read32(target, RP2350_QMI_DIRECT_CSR);
+-	}
++    platform_timeout_s deadline = {0};
++    platform_timeout_set(&deadline, 1000U);
++    const uint32_t empty = RP2350_QMI_DIRECT_CSR_RXEMPTY | RP2350_QMI_DIRECT_CSR_TXEMPTY;
++    while (((status & empty) != empty) || ((status & RP2350_QMI_DIRECT_CSR_BUSY) != 0U)) {
++        if ((status & RP2350_QMI_DIRECT_CSR_RXEMPTY) == 0U) {
++            target_mem32_read16(target, RP2350_QMI_DIRECT_RX);
++        }
++        if ((target_mem32_read(target, &status, RP2350_QMI_DIRECT_CSR, sizeof(status))) ||
++            (platform_timeout_is_expired(&deadline))) {
++            raise_exception(EXCEPTION_TIMEOUT, "RP2350 QMI drain failed");
++        }
++    }
+ }
+ 
+@@ -259,6 +287,5 @@
+ 				0xffffU);
+ 		/* Wait for the cycles to complete */
+-		while (target_mem32_read32(target, RP2350_QMI_DIRECT_CSR) & RP2350_QMI_DIRECT_CSR_BUSY)
+-			continue;
++        rp2350_wait(target, RP2350_QMI_DIRECT_CSR, RP2350_QMI_DIRECT_CSR_BUSY, 0U);
+ 		target_mem32_write32(target, RP2350_QMI_DIRECT_CSR | RP2350_REG_ACCESS_WRITE_ATOMIC_BITCLR,
+ 			RP2350_QMI_DIRECT_CSR_DIRECT_ENABLE | RP2350_QMI_DIRECT_CSR_ASSERT_CS0N);
+@@ -282,6 +309,5 @@
+ 			RP2350_QMI_DIRECT_TX_NOPUSH_RX | 0xf5U);
+ 	/* Wait for the cycles to complete */
+-	while (target_mem32_read32(target, RP2350_QMI_DIRECT_CSR) & RP2350_QMI_DIRECT_CSR_BUSY)
+-		continue;
++    rp2350_wait(target, RP2350_QMI_DIRECT_CSR, RP2350_QMI_DIRECT_CSR_BUSY, 0U);
+ 	target_mem32_write32(target, RP2350_QMI_DIRECT_CSR | RP2350_REG_ACCESS_WRITE_ATOMIC_BITCLR,
+ 		RP2350_QMI_DIRECT_CSR_DIRECT_ENABLE | RP2350_QMI_DIRECT_CSR_ASSERT_CS0N);
+@@ -292,6 +318,5 @@
+ 		RP2350_QMI_DIRECT_TX_MODE_SINGLE | RP2350_QMI_DIRECT_TX_DATA_16BIT | RP2350_QMI_DIRECT_TX_NOPUSH_RX | 0xffffU);
+ 	/* Wait for the cycles to complete */
+-	while (target_mem32_read32(target, RP2350_QMI_DIRECT_CSR) & RP2350_QMI_DIRECT_CSR_BUSY)
+-		continue;
++    rp2350_wait(target, RP2350_QMI_DIRECT_CSR, RP2350_QMI_DIRECT_CSR_BUSY, 0U);
+ 	target_mem32_write32(target, RP2350_QMI_DIRECT_CSR | RP2350_REG_ACCESS_WRITE_ATOMIC_BITCLR,
+ 		RP2350_QMI_DIRECT_CSR_DIRECT_ENABLE | RP2350_QMI_DIRECT_CSR_ASSERT_CS0N);
+@@ -303,6 +328,5 @@
+ 			RP2350_QMI_DIRECT_TX_NOPUSH_RX | 0xffU);
+ 	/* Wait for the cycles to complete */
+-	while (target_mem32_read32(target, RP2350_QMI_DIRECT_CSR) & RP2350_QMI_DIRECT_CSR_BUSY)
+-		continue;
++    rp2350_wait(target, RP2350_QMI_DIRECT_CSR, RP2350_QMI_DIRECT_CSR_BUSY, 0U);
+ 	target_mem32_write32(target, RP2350_QMI_DIRECT_CSR | RP2350_REG_ACCESS_WRITE_ATOMIC_BITCLR,
+ 		RP2350_QMI_DIRECT_CSR_DIRECT_ENABLE | RP2350_QMI_DIRECT_CSR_ASSERT_CS0N);
+@@ -320,8 +344,6 @@
+ 		target_mem32_write32(target, RP2350_RESETS_RESET | RP2350_REG_ACCESS_WRITE_ATOMIC_BITCLR,
+ 			RP2350_RESETS_RESET_IO_QSPI | RP2350_RESETS_RESET_PADS_QSPI);
+-		while ((target_mem32_read32(target, RP2350_RESETS_RESET_DONE) &
+-				   (RP2350_RESETS_RESET_IO_QSPI | RP2350_RESETS_RESET_PADS_QSPI)) !=
+-			(RP2350_RESETS_RESET_IO_QSPI | RP2350_RESETS_RESET_PADS_QSPI))
+-			continue;
++        const uint32_t resets = RP2350_RESETS_RESET_IO_QSPI | RP2350_RESETS_RESET_PADS_QSPI;
++        rp2350_wait(target, RP2350_RESETS_RESET_DONE, resets, resets);
+ 
+ 		/* Configure the GPIOs to be QMI controlled */
+@@ -362,6 +384,5 @@
+ 			target, RP2350_QMI_DIRECT_CSR | RP2350_REG_ACCESS_WRITE_ATOMIC_BITSET, RP2350_QMI_DIRECT_CSR_DIRECT_ENABLE);
+ 		/* Wait for the ongoing transaction to stop */
+-		while (target_mem32_read32(target, RP2350_QMI_DIRECT_CSR) & RP2350_QMI_DIRECT_CSR_BUSY)
+-			continue;
++        rp2350_wait(target, RP2350_QMI_DIRECT_CSR, RP2350_QMI_DIRECT_CSR_BUSY, 0U);
+ 	} else {
+ 		/* Otherwise, we were already in direct mode, so empty down the FIFOs and clear the chip selects */
+@@ -423,4 +444,5 @@
+ 		target_mem32_write32(
+ 			target, RP2350_QMI_DIRECT_TX, RP2350_QMI_DIRECT_TX_MODE_SINGLE | RP2350_QMI_DIRECT_TX_DATA_8BIT);
++        rp2350_wait(target, RP2350_QMI_DIRECT_CSR, RP2350_QMI_DIRECT_CSR_RXEMPTY, 0U);
+ 		data[i] = target_mem32_read8(target, RP2350_QMI_DIRECT_RX);
+ 	}
+@@ -437,19 +459,25 @@
+ 	/* Write out the data associated with this transaction */
+ 	const uint8_t *const data = (const uint8_t *)buffer;
+-	for (size_t i = 0; i < length; i += 2U) {
+-		target_mem32_write32(target, RP2350_QMI_DIRECT_TX,
+-			RP2350_QMI_DIRECT_TX_MODE_SINGLE | RP2350_QMI_DIRECT_TX_DATA_16BIT | RP2350_QMI_DIRECT_TX_NOPUSH_RX |
+-				read_le2(data, i));
+-		/* Every 8 bytes when page programming, invalidate the associated cache line */
+-		if (command == SPI_FLASH_CMD_PAGE_PROGRAM && (i & 7U) == 7U)
+-			target_mem32_write32(
+-				target, RP2350_XIP_CACHE_BASE + RP2350_XIP_CACHE_INVALIDATE_BY_ADDRESS + address + (i & ~7U), 0U);
+-	}
++    for (size_t i = 0U; i < length; i += 2U) {
++        const uint32_t word = ((length - i) >= 2U) ?
++            (RP2350_QMI_DIRECT_TX_DATA_16BIT | read_le2(data, i)) : (RP2350_QMI_DIRECT_TX_DATA_8BIT | data[i]);
++        if (target_mem32_write32(target, RP2350_QMI_DIRECT_TX, RP2350_QMI_DIRECT_TX_NOPUSH_RX | word)) {
++            raise_exception(EXCEPTION_ERROR, "RP2350 QMI transmit failed");
++        }
++    }
+ 	/* Wait for the transaction cycles to complete */
+-	while (target_mem32_read32(target, RP2350_QMI_DIRECT_CSR) & RP2350_QMI_DIRECT_CSR_BUSY)
+-		continue;
++    rp2350_wait(target, RP2350_QMI_DIRECT_CSR, RP2350_QMI_DIRECT_CSR_BUSY, 0U);
+ 	/* Deselect the Flash to complete the transaction */
+ 	target_mem32_write32(
+ 		target, RP2350_QMI_DIRECT_CSR | RP2350_REG_ACCESS_WRITE_ATOMIC_BITCLR, RP2350_QMI_DIRECT_CSR_ASSERT_CS0N);
++    /* Maintenance opcodes occupy the low three address bits and require byte stores. */
++    if (command == SPI_FLASH_CMD_PAGE_PROGRAM) {
++        for (size_t line = address & ~7U; line < (address + length); line += 8U) {
++            const uint32_t op = RP2350_XIP_CACHE_BASE + line + RP2350_XIP_CACHE_INVALIDATE_BY_ADDRESS;
++            if (target_mem32_write8(target, op, 0U)) {
++                raise_exception(EXCEPTION_ERROR, "RP2350 XIP invalidation failed");
++            }
++        }
++    }
+ }
+ 
+@@ -459,6 +487,5 @@
+ 	rp2350_spi_setup_xfer(target, command, address);
+ 	/* Wait for the transaction cycles to complete */
+-	while (target_mem32_read32(target, RP2350_QMI_DIRECT_CSR) & RP2350_QMI_DIRECT_CSR_BUSY)
+-		continue;
++    rp2350_wait(target, RP2350_QMI_DIRECT_CSR, RP2350_QMI_DIRECT_CSR_BUSY, 0U);
+ 	/* Deselect the Flash to execute the transaction */
+ 	target_mem32_write32(
+--- a/src/target/sfdp.c
++++ b/src/target/sfdp.c
+@@ -47,5 +47,5 @@
+ 	DEBUG_INFO("%" PRIu32 " byte SFDP read at 0x%" PRIx32 ":\n", length, address);
+ 	const uint8_t *const data = buffer;
+-	for (size_t i = 0; i < length; i += 8U) {
++    for (size_t i = 0; (i + 8U) <= length; i += 8U) {
+ 		DEBUG_INFO("\t%02x %02x %02x %02x %02x %02x %02x %02x\n", data[i], data[i + 1U], data[i + 2U], data[i + 3U],
+ 			data[i + 4U], data[i + 5U], data[i + 6U], data[i + 7U]);
+@@ -60,8 +60,9 @@
+ static inline size_t sfdp_memory_density_to_capacity_bits(const uint8_t *const density)
+ {
+-	if (SFDP_DENSITY_IS_EXPONENTIAL(density))
+-		return 1U << SFDP_DENSITY_VALUE(density);
+-	else /* NOLINT(readability-else-after-return) */
+-		return SFDP_DENSITY_VALUE(density) + 1U;
++    const uint32_t value = SFDP_DENSITY_VALUE(density);
++    if (SFDP_DENSITY_IS_EXPONENTIAL(density)) {
++        return (value < 32U) ? (1U << value) : 0U;
++    }
++    return value + 1U;
+ }
+ 
+@@ -70,5 +71,8 @@
+ 	const spi_read_func spi_read)
+ {
+-	sfdp_basic_parameter_table_s parameter_table;
++    if (length < offsetof(sfdp_basic_parameter_table_s, erase_timing)) {
++        return (spi_parameters_s){0};
++    }
++    sfdp_basic_parameter_table_s parameter_table = {0};
+ 	const size_t table_length = MIN(sizeof(sfdp_basic_parameter_table_s), length);
+ 	spi_read(target, SPI_FLASH_CMD_READ_SFDP, address, &parameter_table, table_length);
+@@ -79,5 +83,6 @@
+ 	for (size_t i = 0; i < SFDP_ERASE_TYPES; ++i) {
+ 		erase_parameters_s *erase_type = &parameter_table.erase_types[i];
+-		if (erase_type->opcode == parameter_table.sector_erase_opcode) {
++        if ((erase_type->opcode == parameter_table.sector_erase_opcode) && (erase_type->opcode != 0U) &&
++            (erase_type->opcode != 0xffU) && (erase_type->erase_size_exponent < 32U)) {
+ 			result.sector_erase_opcode = erase_type->opcode;
+ 			result.sector_size = SFDP_ERASE_SIZE(erase_type);
+@@ -87,8 +92,10 @@
+ 	// The timing and page size DWORD was added in JESD216A. It is marked as
+ 	// version 1.5.
+-	if (header->version_major > 1 || (header->version_major == 1 && header->version_minor >= 5))
+-		result.page_size = SFDP_PAGE_SIZE(parameter_table);
+-	else
+-		result.page_size = 256;
++    if ((length >= offsetof(sfdp_basic_parameter_table_s, operational_prohibitions)) &&
++        ((header->version_major > 1U) || ((header->version_major == 1U) && (header->version_minor >= 5U)))) {
++        result.page_size = SFDP_PAGE_SIZE(parameter_table);
++    } else {
++        result.page_size = 256U;
++    }
+ 
+ 	return result;
+@@ -97,5 +104,5 @@
+ bool sfdp_read_parameters(target_s *const target, spi_parameters_s *params, const spi_read_func spi_read)
+ {
+-	sfdp_header_s header;
++    sfdp_header_s header = {0};
+ 	spi_read(target, SPI_FLASH_CMD_READ_SFDP, SFDP_HEADER_ADDRESS, &header, sizeof(header));
+ 	sfdp_debug_print(SFDP_HEADER_ADDRESS, &header, sizeof(header));
+@@ -104,5 +111,5 @@
+ 
+ 	for (size_t i = 0; i <= header.parameter_headers_count; ++i) {
+-		sfdp_parameter_table_header_s table_header;
++        sfdp_parameter_table_header_s table_header = {0};
+ 		spi_read(target, SPI_FLASH_CMD_READ_SFDP, SFDP_TABLE_HEADER_ADDRESS + (sizeof(table_header) * i), &table_header,
+ 			sizeof(table_header));
+--- a/src/target/spi.c
++++ b/src/target/spi.c
+@@ -35,4 +35,16 @@
+ #include "sfdp.h"
+ 
++/**
++ * \brief Wait for a flash operation with a deadline independent of progress reports.
++ *
++ * \param[in,out] target Connected device.
++ * \param[in] flash Selected chip.
++ * \param[in,out] progress Optional progress timer.
++ * \param[in] timeout_ms Maximum busy time in milliseconds.
++ * \return False on timeout.
++ */
++static bool bmp_spi_wait_ready(target_s *target, const spi_flash_s *flash, platform_timeout_s *progress,
++    uint32_t timeout_ms);
++
+ static bool bmp_spi_flash_erase(target_flash_s *flash, target_addr_t addr, size_t length);
+ static bool bmp_spi_flash_write(target_flash_s *flash, target_addr_t dest, const void *src, size_t length);
+@@ -116,5 +128,5 @@
+ 	}
+ 
+-	spi_parameters_s spi_parameters;
++    spi_parameters_s spi_parameters = {0};
+ 	if (!sfdp_read_parameters(target, &spi_parameters, spi_read)) {
+ 		/* SFDP readout failed, so make some assumptions and hope for the best. */
+@@ -125,4 +137,13 @@
+ 		DEBUG_WARN("SFDP read failed. Using best guess.\n");
+ 	}
++    /* The common erase and program commands carry exactly three address bytes. */
++    if ((spi_parameters.capacity == 0U) || (spi_parameters.capacity > 0x01000000U) ||
++        (spi_parameters.sector_size == 0U) || ((spi_parameters.capacity % spi_parameters.sector_size) != 0U) ||
++        (spi_parameters.page_size < 2U) || (spi_parameters.page_size > 4096U) ||
++        (spi_parameters.page_size > spi_parameters.sector_size)) {
++        DEBUG_ERROR("Unsupported SPI flash geometry\n");
++        free(spi_flash);
++        return NULL;
++    }
+ 	DEBUG_INFO("Flash size: %" PRIu32 "MiB\n", (uint32_t)spi_parameters.capacity / (1024U * 1024U));
+ 
+@@ -145,4 +166,20 @@
+ }
+ 
++static bool bmp_spi_wait_ready(target_s *const target, const spi_flash_s *const flash,
++    platform_timeout_s *const progress, const uint32_t timeout_ms)
++{
++    platform_timeout_s deadline = {0};
++    platform_timeout_set(&deadline, timeout_ms);
++    while ((bmp_spi_read_status(target, flash) & SPI_FLASH_STATUS_BUSY) != 0U) {
++        if (platform_timeout_is_expired(&deadline)) {
++            return false;
++        }
++        if (progress) {
++            target_print_progress(progress);
++        }
++    }
++    return true;
++}
++
+ bool bmp_spi_mass_erase(target_flash_s *const flash, platform_timeout_s *const print_progess)
+ {
+@@ -160,10 +197,5 @@
+ 	/* Execute a full chip erase and wait for the operation to complete */
+ 	spi_flash->run_command(target, SPI_FLASH_CMD_CHIP_ERASE, 0U);
+-	while (bmp_spi_read_status(target, spi_flash) & SPI_FLASH_STATUS_BUSY) {
+-		if (print_progess)
+-			target_print_progress(print_progess);
+-	}
+-
+-	return true;
++    return bmp_spi_wait_ready(target, spi_flash, print_progess, 600000U);
+ }
+ 
+@@ -179,7 +211,5 @@
+ 	spi_flash->run_command(
+ 		target, SPI_FLASH_CMD_SECTOR_ERASE | SPI_FLASH_OPCODE(spi_flash->sector_erase_opcode), addr - flash->start);
+-	while (bmp_spi_read_status(target, spi_flash) & SPI_FLASH_STATUS_BUSY)
+-		continue;
+-	return true;
++    return bmp_spi_wait_ready(target, spi_flash, NULL, 120000U);
+ }
+ 
+@@ -198,6 +228,7 @@
+ 		const size_t amount = MIN(length - offset, spi_flash->page_size);
+ 		spi_flash->write(target, SPI_FLASH_CMD_PAGE_PROGRAM, begin + offset, buffer + offset, amount);
+-		while (bmp_spi_read_status(target, spi_flash) & SPI_FLASH_STATUS_BUSY)
+-			continue;
++        if (!bmp_spi_wait_ready(target, spi_flash, NULL, 5000U)) {
++            return false;
++        }
+ 	}
+ 	return true;
+--- a/src/target/target.c
++++ b/src/target/target.c
+@@ -26,4 +26,5 @@
+ #include <stdarg.h>
+ #include <assert.h>
++#include <errno.h>
+ 
+ #ifndef _MSC_VER
+@@ -43,4 +44,14 @@
+ 
+ #define FLASH_WRITE_BUFFER_CEILING 1024U
++
++/**
++ * \brief Locate the exact portion of the temporary GDB File-I/O buffer.
++ *
++ * \param[in] target Device whose first RAM address was advertised to GDB.
++ * \param[in] addr Start of the requested transfer.
++ * \param[in] len Byte count of the requested transfer.
++ * \return Buffer slice or NULL if the full request does not fit.
++ */
++static uint8_t *target_fileio_slice(const target_s *target, target_addr64_t addr, size_t len);
+ 
+ static bool target_cmd_mass_erase(target_s *target, int argc, const char **argv);
+@@ -141,4 +152,5 @@
+ 		target_s *next_target = target->next;
+ 		TRY (EXCEPTION_ALL) {
++            target_flash_abort(target);
+ 			if (target->attached && target->detach)
+ 				target->detach(target);
+@@ -205,4 +217,7 @@
+ target_s *target_attach(target_s *target, target_controller_s *controller)
+ {
++    if (!target_flash_abort(target)) {
++        return NULL;
++    }
+ 	if (target->tc)
+ 		target->tc->destroy_callback(target->tc, target);
+@@ -376,4 +391,5 @@
+ {
+ 	DEBUG_TARGET("Detaching from target\n");
++    target_flash_abort(target);
+ 	if (target->detach)
+ 		target->detach(target);
+@@ -393,4 +409,17 @@
+ 
+ /* Memory access functions */
++static uint8_t *target_fileio_slice(const target_s *const target, const target_addr64_t addr, const size_t len)
++{
++    if ((!target->ram) || (!target->tc) || (!target->tc->semihosting_buffer_ptr) || (addr < target->ram->start)) {
++        return NULL;
++    }
++    const target_addr64_t offset = addr - target->ram->start;
++    const size_t capacity = target->tc->semihosting_buffer_len;
++    if ((offset > capacity) || (len > (capacity - (size_t)offset))) {
++        return NULL;
++    }
++    return (uint8_t *)target->tc->semihosting_buffer_ptr + (size_t)offset;
++}
++
+ bool target_mem32_read(target_s *const target, void *const dest, const target_addr_t src, const size_t len)
+ {
+@@ -402,13 +431,18 @@
+ 	/* If we're processing a semihosting syscall and it needs IO redirected, handle that instead */
+ 	if (target->target_options & TOPT_IN_SEMIHOSTING_SYSCALL) {
+-		/* Make sure we can't go over the bounds of the buffer */
+-		const size_t amount = MIN(len, target->tc->semihosting_buffer_len);
+-		/* Copy data into the request destination buffer from the semihosting buffer */
+-		memcpy(dest, target->tc->semihosting_buffer_ptr, amount);
+-		return false;
++        uint8_t *const slice = target_fileio_slice(target, src, len);
++        if ((!slice) || ((len != 0U) && (!dest))) {
++            return true;
++        }
++        if (len != 0U) {
++            memcpy(dest, slice, len);
++        }
++        return false;
+ 	}
+ 	/* Otherwise if the target defines a memory read function, call that instead and check for errors */
+-	if (target->mem_read)
+-		target->mem_read(target, dest, src, len);
++    if (!target->mem_read) {
++        return len != 0U;
++    }
++    target->mem_read(target, dest, src, len);
+ 	return target_check_error(target);
+ }
+@@ -423,13 +457,18 @@
+ 	/* If we're processing a semihosting syscall and it needs IO redirected, handle that instead */
+ 	if (target->target_options & TOPT_IN_SEMIHOSTING_SYSCALL) {
+-		/* Make sure we can't go over the bounds of the buffer */
+-		const size_t amount = MIN(len, target->tc->semihosting_buffer_len);
+-		/* Copy data into the semihosting buffer from the request source buffer */
+-		memcpy(target->tc->semihosting_buffer_ptr, src, amount);
+-		return false;
++        uint8_t *const slice = target_fileio_slice(target, dest, len);
++        if ((!slice) || ((len != 0U) && (!src))) {
++            return true;
++        }
++        if (len != 0U) {
++            memcpy(slice, src, len);
++        }
++        return false;
+ 	}
+ 	/* Otherwise if the target defines a memory write function, call that instead and check for errors */
+-	if (target->mem_write)
+-		target->mem_write(target, dest, src, len);
++    if (!target->mem_write) {
++        return len != 0U;
++    }
++    target->mem_write(target, dest, src, len);
+ 	return target_check_error(target);
+ }
+@@ -617,30 +656,47 @@
+ 
+ /* Target-specific commands */
++bool target_parse_u32(const char *const text, uint32_t *const value)
++{
++    if ((text[0] < '0') || (text[0] > '9')) {
++        return false;
++    }
++    char *end = NULL;
++    errno = 0;
++    const unsigned long parsed = strtoul(text, &end, 0);
++    if ((errno != 0) || (*end != '\0') || (parsed > UINT32_MAX)) {
++        return false;
++    }
++    *value = (uint32_t)parsed;
++    return true;
++}
++
+ static bool target_cmd_mass_erase(target_s *const target, const int argc, const char **const argv)
+ {
+-	(void)argc;
+-	(void)argv;
+-	if (!target) {
+-		gdb_out("Mass erase not available\n");
+-		return true;
+-	}
+-	gdb_out("Erasing device Flash: ");
+-	const bool result = target_flash_mass_erase(target);
+-	gdb_out("done\n");
+-	return result;
++    /* The command dispatcher also sends ambiguous prefixes such as "erase" here. */
++    if ((!target) || (argc != 1) || (strcmp(argv[0], "erase_mass") != 0) || (target->flash_mode)) {
++        gdb_out("Use 'monitor erase_mass' outside a pending flash operation.\n");
++        return false;
++    }
++    gdb_out("Erasing device Flash: ");
++    const bool result = target_flash_mass_erase(target);
++    gdb_out(result ? "done\n" : "failed\n");
++    return result;
+ }
+ 
+ static bool target_cmd_range_erase(target_s *const target, const int argc, const char **const argv)
+ {
+-	if (argc < 3) {
+-		gdb_out("usage: monitor erase_range <address> <count>\n");
+-		gdb_out("\t<address> is an address in the first page to erase\n");
+-		gdb_out("\t<count> is the number bytes after that to erase, rounded to the next higher whole page\n");
+-		return true;
+-	}
+-	const uint32_t addr = strtoul(argv[1], NULL, 0);
+-	const uint32_t length = strtoul(argv[2], NULL, 0);
+-
+-	return target_flash_erase(target, addr, length);
++    uint32_t addr = 0U;
++    uint32_t length = 0U;
++    if ((!target) || (target->flash_mode) || (argc != 3) || (!target_parse_u32(argv[1], &addr)) ||
++        (!target_parse_u32(argv[2], &length)) || (length == 0U)) {
++        gdb_out("usage: monitor erase_range <address> <count>\n");
++        gdb_out("The range is rounded out to whole pages.\n");
++        return false;
++    }
++    if (!target_flash_erase(target, addr, length)) {
++        target_flash_abort(target);
++        return false;
++    }
++    return target_flash_complete(target);
+ }
+ 
+--- a/src/target/target_internal.h
++++ b/src/target/target_internal.h
+@@ -229,4 +229,21 @@
+ void target_add_flash(target_s *target, target_flash_s *flash);
+ 
++/**
++ * \brief Discard pending writes, finish driver operations and leave flash mode.
++ *
++ * \param[in,out] target Target to clean up. Null is allowed.
++ * \return False on a driver cleanup failure.
++ */
++bool target_flash_abort(target_s *target);
++
++/**
++ * \brief Parse a complete unsigned monitor operand, including C-style base prefixes.
++ *
++ * \param[in] text Input token.
++ * \param[out] value Parsed number on success.
++ * \return False for a sign, overflow or invalid syntax.
++ */
++bool target_parse_u32(const char *text, uint32_t *value);
++
+ /* No-op stub for enter flash mode */
+ bool target_enter_flash_mode_stub(target_s *target);

@@ -25,6 +25,7 @@
 
 #include "hardware/dma.h"
 #include "hardware/pio.h"
+#include "hardware/sync.h"
 #include "dma_ex.h"
 
 #include "platform.h"
@@ -115,7 +116,7 @@ static bool tap_pio_dma_wait_for_finish(PIO pio, uint32_t sm)
 
     while (dma_channel_is_busy(pio_dma_channel)) {
         if ((time_us_32() - start_us) >= timeout_us) {
-            dma_channel_abort(pio_dma_channel);
+            dma_ex_channel_abort_safe((uint32_t)pio_dma_channel);
             tap_pio_recover_sm(pio, sm);
             return false;
         }
@@ -136,6 +137,8 @@ static void tap_pio_dma_start(PIO pio, uint32_t sm, const void *buffer_send, con
 
     channel_config_set_dreq(&tx_config, pio_get_dreq(pio, sm, true));
 
+    /* Ensure non-volatile caller writes to buffer_send are visible before DMA reads them. */
+    __dmb();
     dma_channel_configure(pio_dma_channel, &tx_config, &(pio->txf[sm]), buffer_send, data_amount, true);
 }
 
@@ -304,7 +307,7 @@ bool tap_pio_dma_send_recv_uint32(PIO pio, uint32_t sm, const uint32_t *buffer_s
          * hang the TAP task. Abort the DMA so the channel is reusable, then recover the SM so the
          * next caller starts from the program entry point instead of mid-instruction. */
         if ((time_us_32() - start_us) >= timeout_us) {
-            dma_channel_abort(pio_dma_channel);
+            dma_ex_channel_abort_safe((uint32_t)pio_dma_channel);
             tap_pio_recover_sm(pio, sm);
             completed = false;
             break;
@@ -358,7 +361,7 @@ bool tap_pio_dma_send_recv_uint8(PIO pio, uint32_t sm, const uint8_t *buffer_sen
         }
         /* Watchdog: see tap_pio_dma_send_recv_uint32. */
         if ((time_us_32() - start_us) >= timeout_us) {
-            dma_channel_abort(pio_dma_channel);
+            dma_ex_channel_abort_safe((uint32_t)pio_dma_channel);
             tap_pio_recover_sm(pio, sm);
             completed = false;
             break;
@@ -376,35 +379,54 @@ bool tap_pio_dma_send_recv_uint8(PIO pio, uint32_t sm, const uint8_t *buffer_sen
 
 uint32_t tap_pio_set_sm_freq(PIO pio, uint32_t sm, uint32_t freq, uint32_t max_interface_freq)
 {
-    uint32_t min_freq = (max_interface_freq >> 16); /* Max divider = 65536 */
+    check_pio_param(pio);
+    check_sm_param(sm);
+
+    uint32_t min_freq = (max_interface_freq >> 16U); /* Max divider = 65536 */
     if (min_freq == 0U) {
         min_freq = 1U;
     }
-    const uint32_t max_freq = max_interface_freq;
 
     if (freq < min_freq) {
         freq = min_freq;
-    } else if (freq > max_freq) {
-        freq = max_freq;
+    } else if (freq > max_interface_freq) {
+        freq = max_interface_freq;
     }
 
     assert(freq != 0U);
 
-    uint32_t clkdiv_int = (max_interface_freq / freq);
-    uint32_t clkdiv_frac = ((((uint64_t)max_interface_freq) << 8) / freq) & 0xFF;
+    /* Round the 16.8 fixed-point divider UP so actual clock never exceeds the requested maximum. */
+    uint64_t divider_fp8 = ((((uint64_t)max_interface_freq) << 8U) + (uint64_t)(freq - 1U)) / (uint64_t)freq;
+    const uint64_t min_divider_fp8 = (1ULL << 8U);
+    const uint64_t max_divider_fp8 = (65536ULL << 8U);
+
+    if (divider_fp8 < min_divider_fp8) {
+        divider_fp8 = min_divider_fp8;
+    } else if (divider_fp8 > max_divider_fp8) {
+        divider_fp8 = max_divider_fp8;
+    }
+
+    uint32_t clkdiv_int = (uint32_t)(divider_fp8 >> 8U);
+    uint32_t clkdiv_frac = (uint32_t)(divider_fp8 & 0xFFU);
 
     if (clkdiv_int > ((uint32_t)UINT16_MAX)) {
-        clkdiv_int = 0;
-        clkdiv_frac = 0;
+        clkdiv_int = 0U;
+        clkdiv_frac = 0U;
     }
 
     pio_sm_set_clkdiv_int_frac8(pio, sm, clkdiv_int, clkdiv_frac);
     pio_sm_clkdiv_restart(pio, sm);
 
-    /* All TAP state machines are programmed to the same rate, so a single budget covers them. */
-    s_operation_timeout_us = (TAP_PIO_OPERATION_TIMEOUT_BASE_US + ((TAP_PIO_MAX_TICKS_PER_BUFFER * 1000000U) / freq));
+    uint32_t actual_freq = (uint32_t)((((uint64_t)max_interface_freq) << 8U) / divider_fp8);
+    if (actual_freq == 0U) {
+        actual_freq = 1U;
+    }
 
-    return freq;
+    /* All TAP state machines are programmed to the same rate, so a single budget covers them. */
+    const uint64_t transfer_budget_us = (((uint64_t)TAP_PIO_MAX_TICKS_PER_BUFFER * 1000000ULL) / (uint64_t)actual_freq);
+    s_operation_timeout_us = (TAP_PIO_OPERATION_TIMEOUT_BASE_US + (uint32_t)transfer_budget_us);
+
+    return actual_freq;
 }
 
 uint32_t tap_pio_get_sm_freq(PIO pio, uint32_t sm, uint32_t max_interface_freq)

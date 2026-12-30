@@ -5,6 +5,8 @@
  *
  * Copyright (C) 2011  Black Sphere Technologies Ltd.
  * Written by Gareth McMullin <gareth@blacksphere.co.nz>
+ * Copyright (C) 2022-2026 1BitSquared <info@1bitsquared.com>
+ * Modified by Rachel Mant <git@dragonmux.network>
  * Modified by Dmitry Rezvanov <dmitry.rezvanov@yandex.ru>
  *
  * This program is free software: you can redistribute it and/or modify
@@ -35,9 +37,12 @@
 #include "exception.h"
 #include "jep106.h"
 #include "adiv5.h"
+#include "target_internal.h"
 #include "jtag_scan.h"
 #include "jtagtap.h"
+#include "tap_pio.h"
 #include "morse.h"
+#include "adiv5_write_pacing.h"
 
 /**********************************************************************************************************************
  * Private Definitions
@@ -64,6 +69,8 @@
  */
 void adiv5_jtag_dp_handler(const uint8_t dev_index)
 {
+    adiv5_write_pacing_reset();
+
     adiv5_debug_port_s *dp = calloc(1, sizeof(*dp));
     if (!dp) { /* calloc failed: heap exhaustion */
         DEBUG_ERROR("calloc: failed in %s\n", __func__);
@@ -115,12 +122,63 @@ void adiv5_jtag_dp_handler(const uint8_t dev_index)
     }
     dp->quirks |= ADIV5_DP_JTAG;
 
-    if (dp->version == 0) {
-        adiv5_dp_error(dp);
-    } else {
-        adiv5_dp_abort(dp, ADIV5_DP_ABORT_STKERRCLR);
+    target_s *const prev_tail = target_list_get_last();
+    TRY (EXCEPTION_ALL) {
+        if (dp->version == 0) {
+            adiv5_dp_error(dp);
+        } else {
+            adiv5_dp_abort(dp, ADIV5_DP_ABORT_STKERRCLR);
+        }
+        adiv5_dp_init(dp);
     }
-    adiv5_dp_init(dp);
+    CATCH () {
+    default: {
+        const uint32_t saved_type = exception_frame.type;
+        const char *const saved_msg = exception_frame.msg;
+        /* Release dp if an exception unwound before adiv5_dp_init() or left its local refcnt++ dangling. */
+        if (dp->refcnt <= 1) {
+            free(dp);
+        } else {
+            dp->refcnt--;
+        }
+        /* Only wipe targets added during this failing DP init so earlier chain positions stay intact. */
+        if (dev_index == 0U) {
+            target_list_free();
+        } else {
+            target_s *extra = (prev_tail != NULL) ? prev_tail->next : target_list;
+            if (prev_tail != NULL) {
+                prev_tail->next = NULL;
+            } else {
+                target_list = NULL;
+            }
+            while (extra != NULL) {
+                target_s *const next_target = extra->next;
+                if ((extra->tc != NULL) && (extra->tc->destroy_callback != NULL)) {
+                    extra->tc->destroy_callback(extra->tc, extra);
+                }
+                if ((extra->priv != NULL) && (extra->priv_free != NULL)) {
+                    extra->priv_free(extra->priv);
+                }
+                while (extra->commands != NULL) {
+                    target_command_s *const tc = extra->commands->next;
+                    free(extra->commands);
+                    extra->commands = tc;
+                }
+                free(extra->target_storage);
+                target_mem_map_free(extra);
+                while (extra->bw_list != NULL) {
+                    void *const next_bw = extra->bw_list->next;
+                    free(extra->bw_list);
+                    extra->bw_list = next_bw;
+                }
+                free(extra);
+                extra = next_target;
+            }
+        }
+        raise_exception(saved_type, saved_msg);
+        break;
+    }
+    }
 }
 
 /**
@@ -133,6 +191,10 @@ void adiv5_jtag_dp_handler(const uint8_t dev_index)
 uint32_t adiv5_jtag_read(adiv5_debug_port_s *dp, uint16_t addr)
 {
     adiv5_jtag_raw_access(dp, ADIV5_LOW_READ, addr, 0);
+    /* No response was posted after a fault or an aborted WAIT. */
+    if (dp->fault != 0U) {
+        return 0U;
+    }
     return adiv5_jtag_raw_access(dp, ADIV5_LOW_READ, ADIV5_DP_RDBUFF, 0);
 }
 
@@ -141,14 +203,24 @@ uint32_t adiv5_jtag_read(adiv5_debug_port_s *dp, uint16_t addr)
  *
  * \param[in,out] dp                ADIv5 debug-port instance.
  * \param[in]     protocol_recovery Unused on JTAG; kept for vtable compatibility with SWD.
- * \return Bits from \c CTRL/STAT.ERR* that were cleared by the call.
+ * \return Sticky bits read before clearing, or a nonzero mask on a transport fault.
  */
 uint32_t adiv5_jtag_clear_error(adiv5_debug_port_s *dp, const bool protocol_recovery)
 {
     (void)protocol_recovery;
+    const bool had_fault = (dp->fault != 0U);
+    dp->fault = 0U;
     const uint32_t status = adiv5_dp_read(dp, ADIV5_DP_CTRLSTAT) & ADIV5_DP_CTRLSTAT_ERRMASK;
-    dp->fault = 0;
-    return adiv5_dp_low_access(dp, ADIV5_LOW_WRITE, ADIV5_DP_CTRLSTAT, status) & 0x32U;
+    if (dp->fault != 0U) {
+        return ADIV5_DP_CTRLSTAT_ERRMASK;
+    }
+
+    /* The write shifts out the preceding RDBUFF response, not the CTRL/STAT value. */
+    adiv5_dp_write(dp, ADIV5_DP_CTRLSTAT, status);
+    if ((had_fault) || (dp->fault != 0U)) {
+        return ADIV5_DP_CTRLSTAT_ERRMASK;
+    }
+    return status & (ADIV5_DP_CTRLSTAT_STICKYORUN | ADIV5_DP_CTRLSTAT_STICKYCMP | ADIV5_DP_CTRLSTAT_STICKYERR);
 }
 
 /**
@@ -163,11 +235,17 @@ uint32_t adiv5_jtag_clear_error(adiv5_debug_port_s *dp, const bool protocol_reco
 uint32_t adiv5_jtag_raw_access(
     adiv5_debug_port_s *const dp, const uint8_t rnw, const uint16_t addr, const uint32_t value)
 {
+    if (((addr & ADIV5_APnDP) != 0U) && (dp->fault != 0U)) {
+        return 0U;
+    }
+
     const uint8_t reg = addr & 0x0cU;
     const uint64_t request = ((uint64_t)value << 3U) | (reg >> 1U) | (rnw ? 1U : 0U);
 
     uint32_t result = 0;
     uint8_t ack = 0;
+
+    adiv5_write_pacing_before(dp, rnw, addr);
 
     /* Set the instruction to the correct one for the kind of access needed */
     jtag_dev_write_ir(dp->dev_index, (addr & ADIV5_APnDP) ? IR_APACC : IR_DPACC);
@@ -178,6 +256,11 @@ uint32_t adiv5_jtag_raw_access(
         uint64_t response = 0;
         /* Send the request and see what response we get back */
         jtag_dev_shift_dr(dp->dev_index, (uint8_t *)&response, (const uint8_t *)&request, 35);
+        /* Even a valid ACK precedes Update-DR and the final TMS return to Idle. */
+        if (!jtagtap_is_ready()) {
+            dp->fault = SWD_ACK_WAIT;
+            return 0U;
+        }
         /* Extract the data portion of the response */
         result = (uint32_t)(response >> 3U);
         /* Then the acknowledgement code */
@@ -213,17 +296,13 @@ uint32_t adiv5_jtag_raw_access(
     /* ADIv6 needs 8 idle cycles run after we get done to ensure the state machine is idle */
     if (dp->version > 2) {
         jtag_proc.jtagtap_cycle(false, false, 8);
+        if (!jtagtap_is_ready()) {
+            dp->fault = SWD_ACK_WAIT;
+            return 0U;
+        }
     }
 
-    /*
-     * After a successful AP DRW write, drain the AP write buffer with a
-     * RDBUFF read to prevent stale AP state from corrupting subsequent
-     * reads (e.g. flash verify via compare-sections / qCRC).
-     * Recursion is bounded: the recursive call uses a DP register address.
-     */
-    if ((!rnw) && (addr == ADIV5_AP_DRW)) {
-        adiv5_jtag_raw_access(dp, ADIV5_LOW_READ, ADIV5_DP_RDBUFF, 0);
-    }
+    adiv5_write_pacing_after(dp, rnw, addr, value);
 
     return result;
 }
@@ -239,6 +318,9 @@ void adiv5_jtag_abort(adiv5_debug_port_s *dp, uint32_t abort)
     uint64_t request = (uint64_t)abort << 3U;
     jtag_dev_write_ir(dp->dev_index, IR_ABORT);
     jtag_dev_shift_dr(dp->dev_index, NULL, (const uint8_t *)&request, 35);
+    if (!jtagtap_is_ready()) {
+        dp->fault = SWD_ACK_WAIT;
+    }
 }
 
 /**
@@ -254,11 +336,6 @@ void adiv5_jtag_abort(adiv5_debug_port_s *dp, uint32_t abort)
  */
 void adiv5_jtag_ensure_idle(adiv5_debug_port_s *dp)
 {
-    /*
-     * On devices where nRST pulls TRST, the JTAG-DP's IR is reset
-     * from DPACC/APACC to IDCODE. We want BYPASS in case of daisy-chaining.
-     */
-    jtag_devs[dp->dev_index].current_ir = 0xffU;
-    /* Ensure the TAP state machine is back in Run-Test/Idle. */
-    jtagtap_soft_reset();
+    (void)dp;
+    jtag_proc.jtagtap_reset();
 }

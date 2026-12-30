@@ -63,9 +63,21 @@ extern const SEGGER_SYSVIEW_OS_API SYSVIEW_X_OS_TraceAPI;
 
 // The target device name
 #if defined(PICO_RP2350)
-#define SYSVIEW_DEVICE_NAME     "RP2350 (Dual Core Cortex-M33)"
+  #if (configNUMBER_OF_CORES > 1)
+    #define SYSVIEW_DEVICE_NAME "RP2350 (Dual Core Cortex-M33)"
+    #define SYSVIEW_CORE_DESC   "Dual Cortex-M33"
+  #else
+    #define SYSVIEW_DEVICE_NAME "RP2350 (Single Core Cortex-M33)"
+    #define SYSVIEW_CORE_DESC   "Cortex-M33"
+  #endif
 #else
-#define SYSVIEW_DEVICE_NAME     "RP2040 (Dual Core Cortex-M0+)"
+  #if (configNUMBER_OF_CORES > 1)
+    #define SYSVIEW_DEVICE_NAME "RP2040 (Dual Core Cortex-M0+)"
+    #define SYSVIEW_CORE_DESC   "Dual Cortex-M0+"
+  #else
+    #define SYSVIEW_DEVICE_NAME "RP2040 (Single Core Cortex-M0+)"
+    #define SYSVIEW_CORE_DESC   "Cortex-M0+"
+  #endif
 #endif
 
 // Frequency of the timestamp. Must match SEGGER_SYSVIEW_GET_TIMESTAMP in SEGGER_SYSVIEW_Conf.h
@@ -86,11 +98,13 @@ extern const SEGGER_SYSVIEW_OS_API SYSVIEW_X_OS_TraceAPI;
 */
 static void _cbSendSystemDesc(void) {
 #if defined(PICO_RP2350)
-  SEGGER_SYSVIEW_SendSysDesc("N="SYSVIEW_APP_NAME",D="SYSVIEW_DEVICE_NAME",O=FreeRTOS,C=Dual Cortex-M33");
-  SEGGER_SYSVIEW_SendSysDesc("I#15=SysTick,I#26=DMA_IRQ_0,I#49=UART0_IRQ,I#50=UART1_IRQ,I#23=TIMER_IRQ_3,I#30=RP2040_USB,I#37=IO_IRQ_BANK0");
+  SEGGER_SYSVIEW_SendSysDesc("N="SYSVIEW_APP_NAME",D="SYSVIEW_DEVICE_NAME",O=FreeRTOS,C="SYSVIEW_CORE_DESC);
+  SEGGER_SYSVIEW_SendSysDesc("I#14=PendSV,I#15=SysTick,I#19=TIMER0_IRQ_3,I#26=DMA_IRQ_0,I#27=DMA_IRQ_1");
+  SEGGER_SYSVIEW_SendSysDesc("I#30=RP2350_USB,I#37=IO_IRQ_BANK0,I#49=UART0_IRQ,I#50=UART1_IRQ");
 #else
-  SEGGER_SYSVIEW_SendSysDesc("N="SYSVIEW_APP_NAME",D="SYSVIEW_DEVICE_NAME",O=FreeRTOS,C=Dual Cortex-M0+");
-  SEGGER_SYSVIEW_SendSysDesc("I#15=SysTick,I#27=DMA_IRQ_0,I#36=UART0_IRQ,I#37=UART1_IRQ,I#19=TIMER_IRQ_3,I#21=RP2040_USB,I#29=IO_IRQ_BANK0");
+  SEGGER_SYSVIEW_SendSysDesc("N="SYSVIEW_APP_NAME",D="SYSVIEW_DEVICE_NAME",O=FreeRTOS,C="SYSVIEW_CORE_DESC);
+  SEGGER_SYSVIEW_SendSysDesc("I#14=PendSV,I#15=SysTick,I#19=TIMER_IRQ_3,I#21=RP2040_USB,I#27=DMA_IRQ_0");
+  SEGGER_SYSVIEW_SendSysDesc("I#28=DMA_IRQ_1,I#29=IO_IRQ_BANK0,I#36=UART0_IRQ,I#37=UART1_IRQ");
 #endif
 }
 

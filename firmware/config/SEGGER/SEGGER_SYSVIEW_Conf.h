@@ -97,6 +97,17 @@ Additional information:
 */
 #define SEGGER_SYSVIEW_RTT_BUFFER_SIZE            (16 * 1024)
 
+#include <stdint.h>
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+uint32_t SEGGER_SYSVIEW_X_GetTimestamp(void);
+#if defined(__cplusplus)
+}
+#endif
+#define SEGGER_SYSVIEW_GET_TIMESTAMP()            SEGGER_SYSVIEW_X_GetTimestamp()
+
 #endif  // SEGGER_SYSVIEW_CONF_H
 
 /*************************** End of file ****************************/

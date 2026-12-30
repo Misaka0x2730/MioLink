@@ -101,12 +101,28 @@ static inline void dma_ex_set_channel_enabled(const uint32_t dma_channel, const 
 }
 
 /**
- * \brief Disable the channel's interrupt on \a irq_index, abort it, and clear any pending IRQ flag.
+ * \brief Disable \c CTRL.EN and abort \a dma_channel safely (RP2350-E5 compliant).
  *
- * Masks the channel in \c INTE first so the ISR cannot observe the in-flight abort,
- * asserts \c CHAN_ABORT and spins on \c CTRL_TRIG.BUSY until the channel has retired
- * any pending transfer, then clears the corresponding bit in \c INTS so a stale
- * completion flag cannot fire once the IRQ is re-enabled.
+ * Clears \c EN via non-triggering \c AL1_CTRL before asserting \c CHAN_ABORT so the channel cannot
+ * re-trigger during abort under errata RP2350-E5. Leaves \c EN cleared; callers that restart without
+ * \c dma_channel_configure() must re-enable \c EN via \ref dma_ex_set_channel_enabled().
+ *
+ * \param[in] dma_channel Channel index (\c 0 ... \c NUM_DMA_CHANNELS-1).
+ */
+static inline void dma_ex_channel_abort_safe(const uint32_t dma_channel)
+{
+    check_dma_channel_param(dma_channel);
+    dma_ex_set_channel_enabled(dma_channel, false, false);
+    dma_channel_abort(dma_channel);
+}
+
+/**
+ * \brief Disable the channel's interrupt on \a irq_index, safely abort it, and clear any pending IRQ flag.
+ *
+ * Masks the channel in \c INTE first so the ISR cannot observe the in-flight abort, clears \c CTRL.EN
+ * via \c AL1_CTRL (RP2350-E5), asserts \c CHAN_ABORT and spins on \c CTRL_TRIG.BUSY until the channel
+ * has retired any pending transfer, then clears the corresponding bit in \c INTS. Leaves \c CTRL.EN
+ * cleared.
  *
  * \param[in] dma_channel Channel index.
  * \param[in] irq_index   IRQ line index in the range \c 0 ... \c NUM_DMA_IRQS-1
@@ -116,6 +132,7 @@ static inline void dma_ex_channel_abort_and_disable_irq(const uint32_t dma_chann
 {
     check_dma_channel_param(dma_channel);
     dma_irqn_set_channel_enabled(irq_index, dma_channel, false);
+    dma_ex_set_channel_enabled(dma_channel, false, false);
     dma_channel_abort(dma_channel);
     dma_irqn_acknowledge_channel(irq_index, dma_channel);
 }

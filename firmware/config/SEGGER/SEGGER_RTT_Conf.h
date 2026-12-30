@@ -144,7 +144,11 @@ Revision: $Rev: 24316 $
 // or define SEGGER_RTT_LOCK() to completely disable interrupts.
 //
 #ifndef   SEGGER_RTT_MAX_INTERRUPT_PRIORITY
-  #define SEGGER_RTT_MAX_INTERRUPT_PRIORITY         (0x20)   // Interrupt priority to lock on SEGGER_RTT_LOCK on Cortex-M3/4 (Default: 0x20)
+  #if defined(PICO_RP2350)
+    #define SEGGER_RTT_MAX_INTERRUPT_PRIORITY       (0x10)
+  #else
+    #define SEGGER_RTT_MAX_INTERRUPT_PRIORITY       (0x20)   // Interrupt priority to lock on SEGGER_RTT_LOCK on Cortex-M3/4 (Default: 0x20)
+  #endif
 #endif
 
 /*********************************************************************
@@ -161,13 +165,13 @@ Revision: $Rev: 24316 $
                                                   "msr   primask, r1  \n\t"                         \
                                                   : "=r" (_SEGGER_RTT__LockState)                                \
                                                   :                                                 \
-                                                  : "r1", "cc"                                      \
+                                                  : "r1", "cc", "memory"                            \
                                                   );
 
     #define SEGGER_RTT_UNLOCK()   __asm volatile ("msr   primask, %0  \n\t"                         \
                                                   :                                                 \
                                                   : "r" (_SEGGER_RTT__LockState)                                 \
-                                                  :                                                 \
+                                                  : "memory"                                        \
                                                   );                                                \
                                 }
   #elif (defined(__ARM_ARCH_7M__) || defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_8M_MAIN__) || defined(__ARM_ARCH_8_1M_MAIN__))
@@ -181,13 +185,13 @@ Revision: $Rev: 24316 $
                                                   "msr   basepri, r1  \n\t"                         \
                                                   : "=r" (_SEGGER_RTT__LockState)                                \
                                                   : "i"(SEGGER_RTT_MAX_INTERRUPT_PRIORITY)          \
-                                                  : "r1", "cc"                                      \
+                                                  : "r1", "cc", "memory"                            \
                                                   );
 
     #define SEGGER_RTT_UNLOCK()   __asm volatile ("msr   basepri, %0  \n\t"                         \
                                                   :                                                 \
                                                   : "r" (_SEGGER_RTT__LockState)                                 \
-                                                  :                                                 \
+                                                  : "memory"                                        \
                                                   );                                                \
                                 }
 

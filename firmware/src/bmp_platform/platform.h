@@ -44,8 +44,8 @@
  **********************************************************************************************************************/
 
 #define TARGET_SWD_IDLE_CYCLES (8) /**< Minimum idle SWD clock cycles between transactions */
-#if (TARGET_SWD_IDLE_CYCLES < 8)
-#error "TARGET_SWD_IDLE_CYCLES should be at least 8"
+#if (TARGET_SWD_IDLE_CYCLES < 8) || (TARGET_SWD_IDLE_CYCLES > 31)
+#error "TARGET_SWD_IDLE_CYCLES must be in the range 8..31"
 #endif
 
 /**
@@ -69,21 +69,29 @@
 #define PLATFORM_HAS_TRACESWO        /**< Platform has traceswo support. */
 #define PLATFORM_HAS_CUSTOM_COMMANDS /**< Platform has custom commands support. */
 
+#define MIOLINK_MONITOR_MAX_TOKENS (64U) /**< Patched BMP command parser capacity, including the command name. */
+
 #if PLATFORM_IS_MIOLINK_BOARD
 #define PLATFORM_HAS_POWER_SWITCH /**< Platform has power switch support */
 #endif
 
-#define GDB_ENDPOINT_NOTIF (0x84) /**< USB notification endpoint address for GDB CDC */
-#define GDB_ENDPOINT       (0x01) /**< USB bulk endpoint address for GDB CDC */
+#define GDB_ENDPOINT_NOTIF (0x04) /**< GDB CDC notification endpoint number; usb.c adds the IN bit */
+#define GDB_ENDPOINT       (0x01) /**< GDB CDC bulk OUT/IN endpoint number; usb.c adds the IN bit */
 
-#define SERIAL_ENDPOINT_NOTIF (0x85) /**< USB notification endpoint for target serial CDC */
-#define SERIAL_ENDPOINT       (0x02) /**< USB bulk endpoint for target serial CDC */
+#define SERIAL_ENDPOINT_NOTIF (0x05) /**< Target serial CDC notification endpoint number; usb.c adds the IN bit */
+#define SERIAL_ENDPOINT       (0x02) /**< Target serial CDC bulk OUT/IN endpoint number; usb.c adds the IN bit */
 
 #if defined(PLATFORM_HAS_TRACESWO)
+#define PLATFORM_HAS_SWO                            /**< Enable SWO monitor commands in Black Magic. */
 #define SWO_ENCODING_MANCHESTER (1)                 /**< Manchester encoding */
 #define SWO_ENCODING_UART       (2)                 /**< UART encoding */
 #define SWO_ENCODING            (SWO_ENCODING_UART) /**< Active SWO line code (NRZ UART on RP2040) */
-#define SWO_ENDPOINT            (0x83)              /**< USB endpoint for decoded SWO stream */
+#define SWO_ENDPOINT            (0x03)              /**< SWO stream endpoint number; usb.c adds the IN bit */
+#endif
+
+#if defined(ENABLE_RTT)
+#define RTT_UP_BUF_SIZE   (1024U + 8U) /**< RTT target->host staging buffer (+8 B alignment/padding). */
+#define RTT_DOWN_BUF_SIZE (2048U)      /**< RTT host->target ring buffer (matches CDC RX FIFO). */
 #endif
 
 /**
@@ -116,7 +124,7 @@ typedef struct {
     uint8_t uart_tx;  /**< Target UART TX GPIO. */
     uint8_t uart_rx;  /**< Target UART RX GPIO. */
     uint8_t reset;    /**< Target reset (nRST) GPIO; \ref PIN_NOT_CONNECTED when absent. */
-    bool reset_state; /**< Level driven on \c reset to assert it (\c true = drive high to reset). */
+    bool reset_state; /**< Level on \c reset that asserts it; \c false is a direct nRST line, driven open drain. */
     /* SWD PIO state-machine configuration; consumed by \c swdptap_init. */
     uint8_t swd_pio_set_pin_base;      /**< First GPIO controlled by PIO \c set (TMS on all current boards). */
     uint8_t swd_pio_set_pin_count;     /**< Number of consecutive pins driven by PIO \c set. */
@@ -155,7 +163,7 @@ typedef struct {
  * Public Data
  **********************************************************************************************************************/
 
-extern bool running_status; /**< BMP "target running" LED / morse hint state. */
+extern volatile bool running_status; /**< BMP "target running" LED / morse hint state. */
 
 #if ENABLE_DEBUG == 1
 extern bool debug_bmp; /**< Verbose BMP logging when \c ENABLE_DEBUG is on. */
@@ -165,17 +173,45 @@ extern bool debug_bmp; /**< Verbose BMP logging when \c ENABLE_DEBUG is on. */
  * Public Functions Prototypes
  **********************************************************************************************************************/
 
+/**
+ * \brief Whether \c miolink_panic has halted the firmware and watchdog feeding must stop.
+ *
+ * \return \c true once \c miolink_panic has been entered; \c false during normal execution.
+ */
+bool platform_is_panic_halted(void);
+
 #if defined(PLATFORM_HAS_POWER_SWITCH)
 /**
- * \brief Whether target power and fault lines report a healthy supply.
+ * \brief Read the switch fault input independently of VTref.
  *
  * Assumes an active-LOW fault input on every supported board, matched by the internal
  * pull-up applied in \ref platform_vtref_init. A board with active-HIGH fault polarity
  * would need a per-board polarity field in \ref platform_vtref_info_t.
  *
- * \return \c true if the target power and fault lines report a healthy supply, \c false otherwise
+ * \return \c true if no fault is asserted, including boards without a switch.
  */
 bool platform_target_is_power_ok(void);
+
+/**
+ * \brief Update the VTref monitor from the core 0 timer under the TPWR lock, including when EN is low.
+ *
+ * \return True for a timeout of the 3.3 V rail monitor. Only act on this result while EN is high.
+ */
+bool platform_target_rail_timed_out(void);
+
+/**
+ * \brief Check the board-level restrictions for sourcing target power.
+ *
+ * \return \c true for boards with a switch and a supported current-limit circuit.
+ */
+bool platform_target_can_source_power(void);
+
+/**
+ * \brief Read and clear the sticky fault latch armed on a failed TPWR enable.
+ *
+ * \return \c true if enabling target power failed due to a fault since the previous consume/toggle; \c false otherwise.
+ */
+bool platform_target_consume_power_fault(void);
 #endif
 
 /**
@@ -216,7 +252,7 @@ const platform_vtref_info_t *platform_get_vtref_info(void);
  */
 void platform_make_board_ident(void);
 
-#if defined(PICO_CYW43_SUPPORTED)
+#if defined(MIOLINK_CYW43_DRIVER) && (MIOLINK_CYW43_DRIVER == 1)
 /**
  * \brief Whether the CYW43 driver initialised, i.e. whether the Pico W LED can be driven.
  *
@@ -239,6 +275,11 @@ void platform_vtref_init(void);
 void platform_vtref_irq_init(void);
 
 #if defined(PLATFORM_HAS_POWER_SWITCH)
+/**
+ * \brief Arm the sticky "TPWR ERROR" morse pattern after a target power fault shutdown.
+ */
+void platform_tpwr_error_set(void);
+
 /**
  * \brief Clear the sticky "TPWR ERROR" morse pattern, if it is the active one.
  */
@@ -274,5 +315,24 @@ void platform_set_error_state(bool state);
  * \param[in] state  \c true while that writer moves data, \c false when it is idle.
  */
 void platform_set_serial_activity(platform_serial_source_t source, bool state);
+
+/**
+ * \brief Atomically replace the Morse message only when the active pointer matches \p expected.
+ *
+ * Avoids cross-core TOCTOU races where one core checks \c morse_msg before calling \c morse(),
+ * overwriting a sticky error queued concurrently by the other core. Safe to call before or under the
+ * scheduler.
+ *
+ * \param[in] expected Required current \c morse_msg pointer (\c NULL matches idle).
+ * \param[in] msg      New Morse message string, or \c NULL to stop playing/repeating.
+ * \param[in] repeat   \c true to repeat \p msg indefinitely.
+ * \return \c true when \c morse_msg matched \p expected and was updated.
+ */
+bool morse_replace_if(const char *expected, const char *msg, bool repeat);
+
+/**
+ * \brief Immediately tear down probe peripherals and reboot into the ROM USB bootloader.
+ */
+void platform_dfu_reboot_now(void);
 
 #endif /* MIOLINK_PLATFORM_H */

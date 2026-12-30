@@ -41,6 +41,7 @@
 #include "target.h"
 #include "target_internal.h"
 #include "gdb_packet.h"
+#include "adiv5_write_pacing.h"
 
 /**********************************************************************************************************************
  * Private Functions Prototypes
@@ -62,6 +63,13 @@ static void dormant_to_swd_sequence(void);
  * \brief Issue the deprecated JTAG-to-SWD select sequence (16-bit pattern) and follow with line reset.
  */
 static void jtag_to_swd_sequence(void);
+
+/**
+ * \brief Release a DP allocation when an exception unwinds before or inside \c adiv5_dp_init.
+ *
+ * \param[in,out] dp Debug-port allocation to release, or \c NULL (no-op).
+ */
+static void adiv5_swd_dp_cleanup_on_exception(adiv5_debug_port_s *dp);
 
 /**********************************************************************************************************************
  * Private Functions
@@ -146,6 +154,21 @@ static void jtag_to_swd_sequence(void)
      * the interface enters reset state
      */
     swd_line_reset_sequence(true);
+}
+
+static void adiv5_swd_dp_cleanup_on_exception(adiv5_debug_port_s *const dp)
+{
+    if (dp == NULL) {
+        return;
+    }
+
+    /* Before adiv5_dp_init() takes its local ref, refcnt is 0; inside adiv5_dp_init(), its
+     * local refcnt++ was never matched by adiv5_dp_unref() on exception unwind. */
+    if (dp->refcnt <= 1) {
+        free(dp);
+    } else {
+        dp->refcnt--;
+    }
 }
 
 /**********************************************************************************************************************
@@ -238,8 +261,9 @@ bool adiv5_swd_scan_targetid(const uint32_t targetid)
 
     /* Free the device list if any */
     target_list_free();
+    adiv5_write_pacing_reset();
 
-    adiv5_debug_port_s *dp = calloc(1, sizeof(*dp));
+    adiv5_debug_port_s *volatile dp = calloc(1, sizeof(*dp));
     if (!dp) { /* calloc failed: heap exhaustion */
         DEBUG_ERROR("calloc: failed in %s\n", __func__);
         return false;
@@ -266,81 +290,121 @@ bool adiv5_swd_scan_targetid(const uint32_t targetid)
     /* Switch out of dormant state */
     dormant_to_swd_sequence();
 
-    uint32_t dp_targetid = targetid;
+    volatile uint32_t dp_targetid = targetid;
+    volatile bool scan_multidrop = false;
+    volatile bool no_usable_dp = false;
 
-    if (!dp_targetid) {
-        /* No targetID given on the command line Try to read ID */
-        /*
-         * ARM Debug Interface Architecture Specification, ADIv5.0 to ADIv5.2. ARM IHI 0031C
-         *
-         * §4.2.6 Limitations of multi-drop
-         *
-         * It is not possible to interrogate a multi-drop Serial Wire Debug system that includes multiple devices to
-         * establish which devices are connected. Because all devices are selected on coming out of a line reset, no
-         * communication with a device is possible without prior selection of that target using its target ID.
-         * Therefore, connection to a multi-drop Serial Wire Debug system that includes multiple devices requires
-         * that either:
-         * - The host has prior knowledge of the devices in the system and is configured before target connection.
-         * - The host attempts auto-detection by issuing a target select command for each of the devices it has been
-         * configured to support.
-          */
+    TRY (EXCEPTION_ALL) {
+        if (!dp_targetid) {
+            /* No targetID given on the command line Try to read ID */
+            /*
+             * ARM Debug Interface Architecture Specification, ADIv5.0 to ADIv5.2. ARM IHI 0031C
+             *
+             * §4.2.6 Limitations of multi-drop
+             *
+             * It is not possible to interrogate a multi-drop Serial Wire Debug system that includes multiple devices to
+             * establish which devices are connected. Because all devices are selected on coming out of a line reset, no
+             * communication with a device is possible without prior selection of that target using its target ID.
+             * Therefore, connection to a multi-drop Serial Wire Debug system that includes multiple devices requires
+             * that either:
+             * - The host has prior knowledge of the devices in the system and is configured before target connection.
+             * - The host attempts auto-detection by issuing a target select command for each of the devices it has been
+             * configured to support.
+             */
 
-        /* Read DPIDR, if the first read fails, try the JTAG to SWD sequence, if that fails, give up */
-        uint32_t dpidr = 0;
-        bool tried_jtag_to_swd = false;
-        while (true) {
-            dpidr = adiv5_dp_read_dpidr(dp);
-            if (dpidr != 0) {
-                /* Successfully read the DPIDR */
+            /* Read DPIDR, if the first read fails, try the JTAG to SWD sequence, if that fails, give up */
+            uint32_t dpidr = 0;
+            bool tried_jtag_to_swd = false;
+            while (true) {
+                dpidr = adiv5_dp_read_dpidr(dp);
+                if (dpidr != 0) {
+                    /* Successfully read the DPIDR */
+                    break;
+                }
+
+                if (!tried_jtag_to_swd) {
+                    jtag_to_swd_sequence();
+                    dp->fault = 0;
+
+                    tried_jtag_to_swd = true;
+
+                    /* Try again */
+                    continue;
+                }
+
+                /* Give up */
+                DEBUG_ERROR("No usable DP found\n");
+                free(dp);
+                dp = NULL;
+                no_usable_dp = true;
                 break;
             }
 
-            if (!tried_jtag_to_swd) {
-                jtag_to_swd_sequence();
-                dp->fault = 0;
-
-                tried_jtag_to_swd = true;
-
-                /* Try again */
-                continue;
+            if (!no_usable_dp) {
+                /* DP must have the version field set so adiv5_dp_read() does protocol recovery correctly */
+                dp->version = (dpidr & ADIV5_DP_DPIDR_VERSION_MASK) >> ADIV5_DP_DPIDR_VERSION_OFFSET;
+                if (dp->version >= 2U) {
+                    /* Match adiv5_dp_init: some DPs initially report the designer alone.
+                     * Do not replay a banked read after line reset before TARGETSEL is known. */
+                    platform_timeout_s timeout = {0};
+                    platform_timeout_set(&timeout, 250U);
+                    for (size_t attempt = 0U; attempt < 128U; ++attempt) {
+                        adiv5_dp_write(dp, ADIV5_DP_SELECT, ADIV5_DP_BANK2);
+                        if (dp->fault == 0U) {
+                            dp_targetid = adiv5_dp_low_access(dp, ADIV5_LOW_READ, ADIV5_DP_TARGETID, 0U);
+                        }
+                        adiv5_dp_write(dp, ADIV5_DP_SELECT, ADIV5_DP_BANK0);
+                        if ((dp->fault != 0U) || ((dp_targetid & ADIV5_DP_TARGETID_TPARTNO_MASK) != 0U) ||
+                            ((attempt != 0U) && (platform_timeout_is_expired(&timeout)))) {
+                            break;
+                        }
+                    }
+                    if ((dp->fault != 0U) || (dp_targetid == 0U)) {
+                        free(dp);
+                        dp = NULL;
+                        no_usable_dp = true;
+                    }
+                }
             }
-
-            /* Give up */
-            DEBUG_ERROR("No usable DP found\n");
-            free(dp);
-            return false;
         }
 
-        /* DP must have the version field set so adiv5_dp_read() does protocol recovery correctly */
-        dp->version = (dpidr & ADIV5_DP_DPIDR_VERSION_MASK) >> ADIV5_DP_DPIDR_VERSION_OFFSET;
-        if (dp->version >= 2U) {
-            /* Read TargetID. Can be done with device in WFI, sleep or reset! */
-            /* TARGETID is on bank 2 */
-            adiv5_dp_write(dp, ADIV5_DP_SELECT, ADIV5_DP_BANK2);
-            dp_targetid = adiv5_dp_read(dp, ADIV5_DP_TARGETID);
-            adiv5_dp_write(dp, ADIV5_DP_SELECT, ADIV5_DP_BANK0);
-        }
-    }
-
-    /* If we were given targetid or we have a DPv2+ device, do a multi-drop scan */
-#if CONFIG_BMDA == 0
-    /* On non hosted platforms, scan_multidrop can be constant */
-    const
-#endif
-        bool scan_multidrop = (targetid) || (dp->version >= 2U);
+        if (!no_usable_dp) {
+            /* If we were given targetid or we have a DPv2+ device, do a multi-drop scan */
+            scan_multidrop = ((targetid != 0U) || (dp->version >= 2U));
 
 #if CONFIG_BMDA == 1
-    if ((scan_multidrop) && (!dp->write_no_check)) {
-        DEBUG_WARN("Discovered multi-drop enabled target but CMSIS_DAP < v1.2 cannot handle multi-drop\n");
-        scan_multidrop = false;
-    }
+            if ((scan_multidrop) && (!dp->write_no_check)) {
+                DEBUG_WARN("Discovered multi-drop enabled target but CMSIS_DAP < v1.2 cannot handle multi-drop\n");
+                scan_multidrop = false;
+            }
 #endif
 
-    if (scan_multidrop) {
-        adiv5_swd_multidrop_scan(dp, dp_targetid);
-    } else {
-        adiv5_dp_abort(dp, ADIV5_DP_ABORT_STKERRCLR);
-        adiv5_dp_init(dp);
+            if (scan_multidrop) {
+                /* adiv5_swd_multidrop_scan() owns and frees dp on both normal return and exception. */
+                adiv5_debug_port_s *const multidrop_dp = dp;
+                dp = NULL;
+                adiv5_swd_multidrop_scan(multidrop_dp, dp_targetid);
+            } else {
+                adiv5_dp_abort(dp, ADIV5_DP_ABORT_STKERRCLR);
+                adiv5_dp_init(dp);
+                dp = NULL;
+            }
+        }
+    }
+    CATCH () {
+    default: {
+        const uint32_t saved_type = exception_frame.type;
+        const char *const saved_msg = exception_frame.msg;
+        adiv5_swd_dp_cleanup_on_exception(dp);
+        /* Destroy any partially discovered targets from this scan so target_list never retains stale nodes. */
+        target_list_free();
+        raise_exception(saved_type, saved_msg);
+        break;
+    }
+    }
+
+    if (no_usable_dp) {
+        return false;
     }
 
     return target_list != NULL;
@@ -381,46 +445,65 @@ void adiv5_swd_multidrop_scan(adiv5_debug_port_s *const dp, const uint32_t targe
 {
     DEBUG_INFO("Handling SWD multi-drop, TARGETID 0x%08" PRIx32 "\n", targetid);
 
-    /* Scan all 16 possible instances (4-bit instance ID) */
-    for (size_t instance = 0; instance < 16U; instance++) {
-        /*
-         * On a write to TARGETSEL immediately following a line reset sequence, the target is selected if both
-         * the following conditions are met:
-         * Bits [31:28] match bits [31:28] in the DLPIDR. (i.e. the instance ID matches)
-         * Bits [27:0] match bits [27:0] in the TARGETID register.
-         * Writing any other value deselects the target.
-         * During the response phase of a write to the TARGETSEL register, the target does not drive the line
-         */
+    adiv5_debug_port_s *volatile target_dp = NULL;
 
-        /* Line reset sequence */
-        swd_line_reset_sequence(true);
-        dp->fault = 0;
+    TRY (EXCEPTION_ALL) {
+        /* Scan all 16 possible instances (4-bit instance ID) */
+        for (size_t instance = 0; instance < 16U; instance++) {
+            /*
+             * On a write to TARGETSEL immediately following a line reset sequence, the target is selected if both
+             * the following conditions are met:
+             * Bits [31:28] match bits [31:28] in the DLPIDR. (i.e. the instance ID matches)
+             * Bits [27:0] match bits [27:0] in the TARGETID register.
+             * Writing any other value deselects the target.
+             * During the response phase of a write to the TARGETSEL register, the target does not drive the line
+             */
 
-        /* Select the instance */
-        dp->write_no_check(ADIV5_DP_TARGETSEL,
-            instance << ADIV5_DP_TARGETSEL_TINSTANCE_OFFSET |
-                (targetid & (ADIV5_DP_TARGETID_TDESIGNER_MASK | ADIV5_DP_TARGETID_TPARTNO_MASK)) | 1U);
+            /* Line reset sequence */
+            swd_line_reset_sequence(true);
+            dp->fault = 0;
 
-        /* Read DPIDR */
-        if (adiv5_dp_read_dpidr(dp) == 0) {
-            /* No DP here, next instance */
-            continue;
+            /* Select the instance */
+            const uint32_t targetsel = ((uint32_t)instance << ADIV5_DP_TARGETSEL_TINSTANCE_OFFSET) |
+                (targetid & (ADIV5_DP_TARGETID_TDESIGNER_MASK | ADIV5_DP_TARGETID_TPARTNO_MASK)) | 1U;
+            dp->write_no_check(ADIV5_DP_TARGETSEL, targetsel);
+
+            /* Read DPIDR */
+            const uint32_t dpidr = adiv5_dp_read_dpidr(dp);
+            if (dpidr == 0U) {
+                /* No DP here, next instance */
+                continue;
+            }
+
+            /* Allocate a new target DP for this instance */
+            adiv5_debug_port_s *const alloc_dp = calloc(1, sizeof(*dp));
+            if (!alloc_dp) { /* calloc failed: heap exhaustion */
+                DEBUG_ERROR("calloc: failed in %s\n", __func__);
+                break;
+            }
+
+            /* Populate the target DP from the initial one */
+            memcpy(alloc_dp, dp, sizeof(*dp));
+            alloc_dp->dev_index = instance;
+            /* Error recovery can run before adiv5_dp_init finishes its own TARGETID read. */
+            alloc_dp->targetsel = targetsel;
+            alloc_dp->version = (dpidr & ADIV5_DP_DPIDR_VERSION_MASK) >> ADIV5_DP_DPIDR_VERSION_OFFSET;
+            target_dp = alloc_dp;
+
+            /* Yield the target DP to adiv5_dp_init */
+            adiv5_dp_abort(alloc_dp, ADIV5_DP_ABORT_STKERRCLR);
+            adiv5_dp_init(alloc_dp);
+            target_dp = NULL;
         }
-
-        /* Allocate a new target DP for this instance */
-        adiv5_debug_port_s *const target_dp = calloc(1, sizeof(*dp));
-        if (!target_dp) { /* calloc failed: heap exhaustion */
-            DEBUG_ERROR("calloc: failed in %s\n", __func__);
-            break;
-        }
-
-        /* Populate the target DP from the initial one */
-        memcpy(target_dp, dp, sizeof(*dp));
-        target_dp->dev_index = instance;
-
-        /* Yield the target DP to adiv5_dp_init */
-        adiv5_dp_abort(target_dp, ADIV5_DP_ABORT_STKERRCLR);
-        adiv5_dp_init(target_dp);
+    }
+    CATCH () {
+    default: {
+        const uint32_t saved_type = exception_frame.type;
+        const char *const saved_msg = exception_frame.msg;
+        adiv5_swd_dp_cleanup_on_exception(target_dp);
+        free(dp);
+        raise_exception(saved_type, saved_msg);
+    }
     }
 
     /* free the initial DP */
@@ -436,9 +519,22 @@ void adiv5_swd_multidrop_scan(adiv5_debug_port_s *const dp, const uint32_t targe
  */
 uint32_t adiv5_swd_read(adiv5_debug_port_s *dp, uint16_t addr)
 {
+    /* Do not let a later read recover and clear a previous failed transfer in this block. */
+    if (dp->fault != 0U) {
+        return 0U;
+    }
     if (addr & ADIV5_APnDP) {
-        adiv5_dp_recoverable_access(dp, ADIV5_LOW_READ, addr, 0);
+        /* Repeating an AP access after a line reset can use a different bank or advance TAR twice. */
+        adiv5_dp_low_access(dp, ADIV5_LOW_READ, addr, 0U);
+        if (dp->fault != 0U) {
+            return 0U;
+        }
         return adiv5_dp_low_access(dp, ADIV5_LOW_READ, ADIV5_DP_RDBUFF, 0);
+    }
+    if ((addr == ADIV5_DP_RDBUFF) || (dp->version >= 2U)) {
+        /* A line reset loses posted completions and resets DPBANKSEL. On DPv2+ the same address may
+         * now select CTRL/STAT instead of TARGETID, or DPIDR instead of a DPv3 BASEPTR register. */
+        return adiv5_dp_low_access(dp, ADIV5_LOW_READ, addr, 0U);
     }
     return adiv5_dp_recoverable_access(dp, ADIV5_LOW_READ, addr, 0);
 }
@@ -448,10 +544,16 @@ uint32_t adiv5_swd_read(adiv5_debug_port_s *dp, uint16_t addr)
  *
  * \param[in,out] dp                ADIv5 debug-port instance.
  * \param[in]     protocol_recovery When \c true, perform a line-reset-based recovery sequence first.
- * \return Bits of \c CTRL/STAT.STICKY* that were cleared, or \c ADIV5_DP_CTRLSTAT_ERRMASK if recovery failed.
+ * \return Sticky bits read before clearing, or a nonzero mask on a transport fault.
  */
 uint32_t adiv5_swd_clear_error(adiv5_debug_port_s *const dp, const bool protocol_recovery)
 {
+    if ((!protocol_recovery) && (dp->fault == SWD_ACK_NO_RESPONSE)) {
+        /* Drain a possible data phase as in adiv5_dp_recoverable_access, then report this block as failed. */
+        uint32_t ignored = 0U;
+        (void)swd_proc.seq_in_parity(&ignored, 32U);
+        return adiv5_swd_clear_error(dp, true);
+    }
     /* Only do the comms reset dance on DPv2+ w/ fault or to perform protocol recovery. */
     if (((dp->version >= 2U) && (dp->fault)) || (protocol_recovery)) {
         /*
@@ -461,6 +563,8 @@ uint32_t adiv5_swd_clear_error(adiv5_debug_port_s *const dp, const bool protocol
          * into the expected state.
          */
         swd_line_reset_sequence(true);
+        /* Line reset clears DP SELECT to 0 on the target without altering MEM-AP CSW/TAR state. */
+        adiv5_write_pacing_dp_reset(dp);
         if (dp->version >= 2U) {
             adiv5_write_no_check(dp, ADIV5_DP_TARGETSEL, dp->targetsel);
         }
@@ -498,10 +602,15 @@ uint32_t adiv5_swd_clear_error(adiv5_debug_port_s *const dp, const bool protocol
     }
 
     /* If there are any, then clear them */
-    if (clr) {
-        adiv5_write_no_check(dp, ADIV5_DP_ABORT, clr);
+    if ((clr != 0U) && (adiv5_write_no_check(dp, ADIV5_DP_ABORT, clr))) {
+        return ADIV5_DP_CTRLSTAT_ERRMASK;
     }
-    dp->fault = 0;
+    /* A timed-out access may leave no sticky bits after DAPABORT. Report it once. */
+    const bool had_fault = (dp->fault != 0U);
+    dp->fault = 0U;
+    if (had_fault) {
+        return ADIV5_DP_CTRLSTAT_ERRMASK;
+    }
     return err &
         (ADIV5_DP_CTRLSTAT_STICKYORUN | ADIV5_DP_CTRLSTAT_STICKYCMP | ADIV5_DP_CTRLSTAT_STICKYERR |
             ADIV5_DP_CTRLSTAT_WDATAERR);
@@ -522,6 +631,9 @@ uint32_t adiv5_swd_raw_access(adiv5_debug_port_s *dp, const uint8_t rnw, const u
         return 0;
     }
 
+    adiv5_write_pacing_before(dp, rnw, addr);
+
+    const bool is_dp_abort_write = ((rnw == ADIV5_LOW_WRITE) && (addr == ADIV5_DP_ABORT));
     const uint8_t request = make_packet_request(rnw, addr);
     uint32_t response = 0;
     uint8_t ack = SWD_ACK_WAIT;
@@ -535,10 +647,18 @@ uint32_t adiv5_swd_raw_access(adiv5_debug_port_s *dp, const uint8_t rnw, const u
             ack = swdtap_adiv5_write_check(request, value);
         }
         if (ack == SWD_ACK_FAULT) {
+            /* At a 1 KiB boundary TAR is rewritten before the next DRW. A FAULT there can
+             * belong to the posted DRW, which retrying TAR would silently lose. BMDA strips A[11:8]. */
+            const bool tar_write = ((rnw == ADIV5_LOW_WRITE) &&
+                ((addr == ADIV5_AP_TAR_LOW) || (addr == ADIV5_AP_TAR_HIGH) || (addr == ADIV5_AP_REG(0x04U)) ||
+                    (addr == ADIV5_AP_REG(0x08U))));
+            if ((is_dp_abort_write) || (tar_write) || (addr == ADIV5_AP_DRW) || (addr == ADIV5_AP_REG(0x0cU)) ||
+                ((rnw == ADIV5_LOW_READ) && (addr == ADIV5_DP_RDBUFF))) {
+                break;
+            }
             DEBUG_ERROR("SWD access resulted in fault, retrying\n");
-            /* On fault, abort the request and repeat */
-            /* Yes, this is self-recursive.. no, we can't think of a better option */
-            adiv5_dp_write(dp, ADIV5_DP_ABORT,
+            /* Clear sticky errors via no-check write so a fault on DP ABORT cannot recurse infinitely. */
+            adiv5_write_no_check(dp, ADIV5_DP_ABORT,
                 ADIV5_DP_ABORT_ORUNERRCLR | ADIV5_DP_ABORT_WDERRCLR | ADIV5_DP_ABORT_STKERRCLR |
                     ADIV5_DP_ABORT_STKCMPCLR);
         }
@@ -546,7 +666,9 @@ uint32_t adiv5_swd_raw_access(adiv5_debug_port_s *dp, const uint8_t rnw, const u
 
     if (ack == SWD_ACK_WAIT) {
         DEBUG_ERROR("SWD access resulted in wait, aborting\n");
-        dp->abort(dp, ADIV5_DP_ABORT_DAPABORT);
+        if (!is_dp_abort_write) {
+            dp->abort(dp, ADIV5_DP_ABORT_DAPABORT);
+        }
         dp->fault = ack;
         return 0;
     }
@@ -574,13 +696,7 @@ uint32_t adiv5_swd_raw_access(adiv5_debug_port_s *dp, const uint8_t rnw, const u
         raise_exception(EXCEPTION_ERROR, "SWD parity error");
     }
 
-    /*
-     * After a successful AP DRW write, drain the AP write buffer with a
-     * RDBUFF read.
-     */
-    if ((!rnw) && (addr == ADIV5_AP_DRW)) {
-        adiv5_swd_raw_access(dp, ADIV5_LOW_READ, ADIV5_DP_RDBUFF, 0);
-    }
+    adiv5_write_pacing_after(dp, rnw, addr, value);
 
     return response;
 }

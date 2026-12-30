@@ -95,6 +95,7 @@ SECTIONS
                        *bmp_platform/platform_vtref.c.o*
                        *bmp_general/adiv5_swd.c.o*
                        *bmp_general/adiv5_jtag.c.o*
+                       *bmp_general/adiv5_write_pacing.c.o*
                        *bmp_general/crc32.c.o*
                        *bmp_general/gdb_if.c.o*
                        *bmp_rtt_swo/*.c.o*
@@ -145,6 +146,7 @@ SECTIONS
                        *bmp_platform/platform_vtref.c.o*
                        *bmp_general/adiv5_swd.c.o*
                        *bmp_general/adiv5_jtag.c.o*
+                       *bmp_general/adiv5_write_pacing.c.o*
                        *bmp_general/crc32.c.o*
                        *bmp_general/gdb_if.c.o*
                        *bmp_rtt_swo/*.c.o*
@@ -229,9 +231,16 @@ SECTIONS
 
         *(.jcr)
         . = ALIGN(4);
-        /* All data end */
-        __data_end__ = .;
     } > RAM AT> FLASH
+
+    .tdata : {
+        . = ALIGN(4);
+        *(.tdata .tdata.* .gnu.linkonce.td.*)
+        /* All data end */
+        __tdata_end = .;
+    } > RAM AT> FLASH
+    PROVIDE(__data_end__ = .);
+
     /* __etext is (for backwards compatibility) the name of the .data init source pointer (...) */
     __etext = LOADADDR(.data);
 
@@ -257,9 +266,18 @@ SECTIONS
     } > SCRATCH_Y AT > FLASH
     __scratch_y_source__ = LOADADDR(.scratch_y);
 
-    .bss  : {
+    .tbss (NOLOAD) : {
         . = ALIGN(4);
         __bss_start__ = .;
+        __tls_base = .;
+        *(.tbss .tbss.* .gnu.linkonce.tb.*)
+        *(.tcommon)
+        __tls_end = .;
+    } > RAM
+
+    .bss  : {
+        . = ALIGN(4);
+        __tbss_end = .;
         *(SORT_BY_ALIGNMENT(SORT_BY_NAME(.bss*)))
         *(COMMON)
         . = ALIGN(4);
@@ -271,8 +289,8 @@ SECTIONS
         __end__ = .;
         end = __end__;
         KEEP(*(.heap*))
-        __HeapLimit = .;
     } > RAM
+    __HeapLimit = ORIGIN(RAM) + LENGTH(RAM);
 
     /* .stack*_dummy section doesn't contains any symbols. It is only
      * used for linker to calculate size of stack sections, and assign
@@ -285,7 +303,7 @@ SECTIONS
      */
     .stack1_dummy (NOLOAD):
     {
-        *(.stack1*)
+        KEEP(*(.stack1*))
     } > SCRATCH_X
     .stack_dummy (NOLOAD):
     {
@@ -305,11 +323,11 @@ SECTIONS
     PROVIDE(__stack = __StackTop);
 
     /* Check if data + heap + stack exceeds RAM limit */
-    ASSERT(__StackLimit >= __HeapLimit, "region RAM overflowed")
+    ASSERT(__StackLimit >= __end__, "region RAM overflowed")
 
     /* Black Magic allocates targets, APs and the flash write buffer from the newlib heap that grows from
        __end__ towards __StackLimit; fail the link instead of discovering the shortage as an OOM on a target. */
-    ASSERT(__StackLimit - __end__ >= 8K, "newlib heap headroom below 8 KiB, trim RAM users first")
+    ASSERT(__StackLimit >= __end__ + 8K, "newlib heap headroom below 8 KiB, trim RAM users first")
 
     ASSERT( __binary_info_header_end - __logical_binary_start <= 256, "Binary info must be in first 256 bytes of the binary")
     /* todo assert on extra code */

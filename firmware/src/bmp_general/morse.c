@@ -27,6 +27,7 @@
 
 #include "general.h"
 #include "morse.h"
+#include "platform.h"
 
 #include "FreeRTOS.h"
 #include "task.h"
@@ -103,6 +104,40 @@ static volatile size_t msg_index = SIZE_MAX;
  */
 static volatile bool morse_repeat = false;
 
+static uint16_t morse_code = 0U; /**< Shift register for the current morse symbol. */
+static uint8_t morse_bits = 0U;  /**< Remaining bits in \ref morse_code. */
+
+/**********************************************************************************************************************
+ * Private Functions Prototypes
+ **********************************************************************************************************************/
+
+#if CONFIG_BMDA != 1
+/**
+ * \brief Apply a new Morse message triple under the caller's critical section.
+ *
+ * \param[in] msg    Uppercase ASCII status string, or \c NULL to stop playing/repeating.
+ * \param[in] repeat \c true to repeat \p msg indefinitely.
+ */
+static void morse_apply_locked(const char *msg, bool repeat);
+#endif
+
+/**********************************************************************************************************************
+ * Private Functions
+ **********************************************************************************************************************/
+
+#if CONFIG_BMDA != 1
+static void morse_apply_locked(const char *const msg, const bool repeat)
+{
+    const bool valid = ((msg != NULL) && (msg[0] != '\0'));
+
+    morse_repeat = (valid) ? repeat : false;
+    msg_index = (valid) ? 0U : SIZE_MAX;
+    morse_msg = (valid) ? msg : NULL;
+    morse_code = 0U;
+    morse_bits = 0U;
+}
+#endif
+
 /**********************************************************************************************************************
  * Public Functions
  **********************************************************************************************************************/
@@ -126,10 +161,29 @@ void morse(const char *const msg, const bool repeat)
     (void)repeat;
 #else
     portENTER_CRITICAL();
-    morse_repeat = repeat;
-    msg_index = msg ? 0U : SIZE_MAX;
-    morse_msg = msg;
+    morse_apply_locked(msg, repeat);
     portEXIT_CRITICAL();
+#endif
+}
+
+bool morse_replace_if(const char *const expected, const char *const msg, const bool repeat)
+{
+#if CONFIG_BMDA == 1
+    (void)expected;
+    (void)msg;
+    (void)repeat;
+    return false;
+#else
+    bool replaced = false;
+
+    portENTER_CRITICAL();
+    if (morse_msg == expected) {
+        morse_apply_locked(msg, repeat);
+        replaced = true;
+    }
+    portEXIT_CRITICAL();
+
+    return replaced;
 #endif
 }
 
@@ -138,48 +192,45 @@ void morse(const char *const msg, const bool repeat)
  *
  * The full body runs under \c portENTER_CRITICAL so a concurrent \ref morse call on core 1 cannot
  * retarget (\ref morse_msg, \ref msg_index, \ref morse_repeat) between the dereference and the index
- * advance. The function-local statics \c code and \c bits are touched only here and therefore inherit
- * the same protection.
+ * advance.
  *
  * \return \c true to drive the status LED on for this tick, \c false to drive it off (always \c false while idle).
  */
 bool morse_update(void)
 {
-    static uint16_t code = 0U;
-    static uint8_t bits = 0U;
-
     portENTER_CRITICAL();
 
-    if (msg_index == SIZE_MAX) {
+    if ((msg_index == SIZE_MAX) || (morse_msg == NULL)) {
         portEXIT_CRITICAL();
         return false;
     }
 
-    if (!bits) {
+    if (morse_bits == 0U) {
         char morse_char = morse_msg[msg_index++];
-        if (!morse_char) {
+        if (morse_char == '\0') {
             if (morse_repeat) {
                 morse_char = morse_msg[0];
                 msg_index = 1U;
             } else {
                 msg_index = SIZE_MAX;
+                morse_msg = NULL;
                 portEXIT_CRITICAL();
                 return false;
             }
         }
         if ((morse_char >= 'A') && (morse_char <= 'Z')) {
             const uint8_t morse_char_index = (uint8_t)morse_char - 'A';
-            code = morse_char_lut[morse_char_index].code;
-            bits = morse_char_lut[morse_char_index].bits;
+            morse_code = morse_char_lut[morse_char_index].code;
+            morse_bits = morse_char_lut[morse_char_index].bits;
         } else {
-            code = 0U;
-            bits = 4U;
+            morse_code = 0U;
+            morse_bits = 4U;
         }
     }
 
-    const bool result = ((code & 1U) != 0U);
-    code >>= 1U;
-    --bits;
+    const bool result = ((morse_code & 1U) != 0U);
+    morse_code >>= 1U;
+    --morse_bits;
 
     portEXIT_CRITICAL();
 

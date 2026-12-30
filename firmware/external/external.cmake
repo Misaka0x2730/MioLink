@@ -1,6 +1,25 @@
 # Find Git for version detection
 find_package(Git QUIET)
 
+function(_miolink_submodule_version SUBMODULE_DIR OUT_VAR)
+    set(_ver "")
+    if(GIT_FOUND AND EXISTS "${SUBMODULE_DIR}/.git")
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" -C "${SUBMODULE_DIR}" describe --tags --always
+            OUTPUT_VARIABLE _ver
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+            RESULT_VARIABLE _res)
+        if(NOT _res EQUAL 0)
+            set(_ver "")
+        endif()
+    endif()
+    if(_ver STREQUAL "")
+        set(_ver "unknown")
+    endif()
+    set(${OUT_VAR} "${_ver}" PARENT_SCOPE)
+endfunction()
+
 # ============================================================================
 # FreeRTOS-Kernel setting up
 # ============================================================================
@@ -10,8 +29,7 @@ set(FREERTOS_KERNEL_PATH ${CMAKE_CURRENT_LIST_DIR}/FreeRTOS-Kernel)
 include(${CMAKE_CURRENT_LIST_DIR}/FreeRTOS-Kernel/portable/ThirdParty/GCC/RP2040/FreeRTOS_Kernel_import.cmake)
 
 # Generate version variable for FreeRTOS-Kernel
-execute_process(COMMAND ${GIT_EXECUTABLE} --git-dir ${CMAKE_CURRENT_LIST_DIR}/FreeRTOS-Kernel/.git describe --tags --always
-    OUTPUT_VARIABLE GIT_FREERTOS_REPO_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE)
+_miolink_submodule_version("${CMAKE_CURRENT_LIST_DIR}/FreeRTOS-Kernel" GIT_FREERTOS_REPO_VERSION)
 
 # ============================================================================
 # TinyUSB setting up
@@ -29,14 +47,16 @@ set(PICO_TINYUSB_PATH ${CMAKE_CURRENT_LIST_DIR}/tinyusb)
 add_library(blackmagic INTERFACE)
 
 include(${CMAKE_CURRENT_LIST_DIR}/../cmake/bmp_targets.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/../cmake/bmp_patches.cmake)
+miolink_prepare_bmp("${CMAKE_CURRENT_LIST_DIR}/blackmagic" "${CMAKE_CURRENT_BINARY_DIR}/blackmagic")
 
 # BlackMagic parameters (see blackmagic meson.build)
 target_compile_definitions(blackmagic INTERFACE
-    GDB_PACKET_BUFFER_SIZE=8192
+    GDB_PACKET_BUFFER_SIZE=4096
     PC_HOSTED=0
     NO_LIBOPENCM3=1
-    DFU_SERIAL_LENGTH=17
-    SYSTICKHZ=100
+    DFU_SERIAL_LENGTH=13
+    SYSTICKHZ=1000
     ENABLE_RTT=1
     PLATFORM_IDENT_DYNAMIC=1
     # Probe firmware (not BMDA host app)
@@ -50,33 +70,28 @@ target_compile_definitions(blackmagic INTERFACE
 
 # BlackMagic sources 
 target_sources(blackmagic INTERFACE
-    ${CMAKE_CURRENT_LIST_DIR}/blackmagic/src/command.c
+    ${CMAKE_CURRENT_BINARY_DIR}/blackmagic/src/command.c
     ${CMAKE_CURRENT_LIST_DIR}/blackmagic/src/exception.c
-    ${CMAKE_CURRENT_LIST_DIR}/blackmagic/src/gdb_main.c
-    ${CMAKE_CURRENT_LIST_DIR}/blackmagic/src/gdb_packet.c
+    ${CMAKE_CURRENT_BINARY_DIR}/blackmagic/src/gdb_main.c
+    ${CMAKE_CURRENT_BINARY_DIR}/blackmagic/src/gdb_packet.c
     ${CMAKE_CURRENT_LIST_DIR}/blackmagic/src/hex_utils.c
     ${CMAKE_CURRENT_LIST_DIR}/blackmagic/src/maths_utils.c
-    ${CMAKE_CURRENT_LIST_DIR}/blackmagic/src/remote.c
-    ${CMAKE_CURRENT_LIST_DIR}/blackmagic/src/rtt.c
+    ${CMAKE_CURRENT_BINARY_DIR}/blackmagic/src/remote.c
+    ${CMAKE_CURRENT_BINARY_DIR}/blackmagic/src/rtt.c
     ${CMAKE_CURRENT_LIST_DIR}/blackmagic/src/timing.c
 )
 
-# BlackMagic target sources (exclude adiv5_swd, adiv5_jtag, swdptap_generic, jtagtap_generic: local PIO
-# implementations live in bmp_general and bmp_tap, and a generic bit-bang transport must not slip in silently)
-file(GLOB blackmagic_targets CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/blackmagic/src/target/*.c")
-list(FILTER blackmagic_targets EXCLUDE REGEX ".*adiv5_swd\\.c$")
-list(FILTER blackmagic_targets EXCLUDE REGEX ".*adiv5_jtag\\.c$")
-list(FILTER blackmagic_targets EXCLUDE REGEX ".*swdptap_generic\\.c$")
-list(FILTER blackmagic_targets EXCLUDE REGEX ".*jtagtap_generic\\.c$")
+# BlackMagic target sources of the families selected in cmake/bmp_targets.cmake. adiv5_swd, adiv5_jtag,
+# swdptap_generic and jtagtap_generic are never listed: local PIO implementations live in bmp_general and bmp_tap.
+bmp_target_sources("${CMAKE_CURRENT_BINARY_DIR}/blackmagic/src/target" blackmagic_targets)
 target_sources(blackmagic INTERFACE ${blackmagic_targets})
 
 # Blackmagic include directories
 target_include_directories(blackmagic INTERFACE ${CMAKE_CURRENT_LIST_DIR}/blackmagic/src/include)
-target_include_directories(blackmagic INTERFACE ${CMAKE_CURRENT_LIST_DIR}/blackmagic/src/target)
+target_include_directories(blackmagic INTERFACE ${CMAKE_CURRENT_BINARY_DIR}/blackmagic/src/target)
 
 # Generate version variable for BlackMagic
-execute_process(COMMAND ${GIT_EXECUTABLE} --git-dir ${CMAKE_CURRENT_LIST_DIR}/blackmagic/.git describe --tags --always
-    OUTPUT_VARIABLE GIT_BMP_REPO_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE)
+_miolink_submodule_version("${CMAKE_CURRENT_LIST_DIR}/blackmagic" GIT_BMP_REPO_VERSION)
 
 # ============================================================================
 # SEGGER RTT setting up
@@ -96,8 +111,8 @@ target_sources(segger_rtt INTERFACE
     ${CMAKE_CURRENT_LIST_DIR}/SEGGER/RTT/RTT/SEGGER_RTT_printf.c
 )
 
-if(PICO_PLATFORM MATCHES "^rp2350")
-    target_sources(segger_rtt INTERFACE 
+if(PICO_PLATFORM STREQUAL "rp2350-arm-s")
+    target_sources(segger_rtt INTERFACE
         ${CMAKE_CURRENT_LIST_DIR}/SEGGER/RTT/RTT/SEGGER_RTT_ASM_ARMv7M.S
     )
 endif()

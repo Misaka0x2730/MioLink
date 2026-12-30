@@ -1,7 +1,7 @@
 /* MioLink RP2350 debug linker script.
  * Based on the Pico SDK rp2350 default linker (src/rp2_common/pico_crt0/rp2350/memmap_default.ld)
- * with a narrowed RAM-resident set (TinyUSB, FreeRTOS, Pico SDK only) — MioLink-local code and
- * Black Magic sources stay in FLASH for stable addresses during debug sessions.
+ * with a narrowed RAM-resident set (TinyUSB, FreeRTOS, Pico SDK, and RISC-V DTM critical paths) -
+ * other MioLink-local code and Black Magic sources stay in FLASH for stable addresses during debug sessions.
  *
  * Defines the following symbols for use by code:
  *  __exidx_start
@@ -64,23 +64,18 @@ SECTIONS
          * FLASH ... we will include any thing excluded here in .data below by default */
         *(.init)
         *libgcc.a:cmse_nonsecure_call.o
+        /* Pico W support is cold code (LED only): keep it in flash instead of the RAM copy. */
+        *pico-sdk/src/rp2_common/pico_cyw43_arch/*.c.o*(.text*)
+        *pico-sdk/src/rp2_common/pico_cyw43_driver/*.c.o*(.text*)
+        *pico-sdk/src/rp2_common/pico_async_context/*.c.o*(.text*)
         *(EXCLUDE_FILE(*libgcc.a:
                        *libg.a:
                        *tinyusb/src/*.c.o*
                        *FreeRTOS-Kernel/*.c.o*
                        *pico-sdk/src/*.c.o*
                        *pico-sdk/src/*.S.o*
-                       *cyw43-driver/*.c.o*
-                       *blackmagic/src/command.c.o*
-                       *blackmagic/src/remote.c.o*
-                       *blackmagic/src/exception.c.o*
-                       *blackmagic/src/timing.c.o*
-                       *blackmagic/src/morse.c.o*
-                       *blackmagic/src/target/target.c.o*
-                       *blackmagic/src/target/semihosting.c.o*
-                       *blackmagic/src/target/riscv*.c.o*
-                       *blackmagic/src/target/stm32*.c.o*
-                       *src/uart_bridge/*.c.o*) .text*)
+                       *blackmagic/src/target/riscv_adi_dtm.c.o*
+                       *blackmagic/src/target/riscv_jtag_dtm.c.o*) .text*)
         *(.fini)
         /* Pull all c'tors into .text */
         *crtbegin.o(.ctors)
@@ -144,25 +139,18 @@ SECTIONS
     .rodata : {
         /* Keep CYW43 WiFi firmware blob and NVRAM in FLASH; uploaded once to the
          * chip at init, so RAM residency would waste ~220 KiB permanently. */
-        *cyw43-driver/*.c.o*(.rodata.w43439*)
-        *cyw43-driver/*.c.o*(.rodata.wifi_nvram*)
+        *cyw43-driver/*.c.o*(.rodata*)
+        *pico-sdk/src/rp2_common/pico_cyw43_arch/*.c.o*(.rodata*)
+        *pico-sdk/src/rp2_common/pico_cyw43_driver/*.c.o*(.rodata*)
+        *pico-sdk/src/rp2_common/pico_async_context/*.c.o*(.rodata*)
         *(EXCLUDE_FILE(*libgcc.a:
-                               *libg.a:
-                               *tinyusb/src/*.c.o*
-                               *FreeRTOS-Kernel/*.c.o*
-                               *pico-sdk/src/*.c.o*
-                               *pico-sdk/src/*.S.o*
-                               *cyw43-driver/*.c.o*
-                               *blackmagic/src/command.c.o*
-                               *blackmagic/src/remote.c.o*
-                               *blackmagic/src/exception.c.o*
-                               *blackmagic/src/timing.c.o*
-                               *blackmagic/src/morse.c.o*
-                               *blackmagic/src/target/target.c.o*
-                               *blackmagic/src/target/semihosting.c.o*
-                               *blackmagic/src/target/riscv*.c.o*
-                               *blackmagic/src/target/stm32*.c.o*
-                               *src/uart_bridge/*.c.o*) .rodata*)
+                       *libg.a:
+                       *tinyusb/src/*.c.o*
+                       *FreeRTOS-Kernel/*.c.o*
+                       *pico-sdk/src/*.c.o*
+                       *pico-sdk/src/*.S.o*
+                       *blackmagic/src/target/riscv_adi_dtm.c.o*
+                       *blackmagic/src/target/riscv_jtag_dtm.c.o*) .rodata*)
         *(.srodata*)
         . = ALIGN(4);
         *(SORT_BY_ALIGNMENT(SORT_BY_NAME(.flashdata*)))
@@ -300,7 +288,7 @@ SECTIONS
      */
     .stack1_dummy (NOLOAD):
     {
-        *(.stack1*)
+        KEEP(*(.stack1*))
     } > SCRATCH_X
     .stack_dummy (NOLOAD):
     {
@@ -332,7 +320,11 @@ SECTIONS
     PROVIDE (__llvm_libc_heap_limit = __HeapLimit);
 
     /* Check if data + heap + stack exceeds RAM limit */
-    ASSERT(__StackLimit >= __HeapLimit, "region RAM overflowed")
+    ASSERT(__StackLimit >= __end__, "region RAM overflowed")
+
+    /* Black Magic allocates targets, APs and the flash write buffer from the newlib heap that grows from
+       __end__ towards __StackLimit; fail the link instead of discovering the shortage as an OOM on a target. */
+    ASSERT(__StackLimit >= __end__ + 8K, "newlib heap headroom below 8 KiB, trim RAM users first")
 
     ASSERT( __binary_info_header_end - __logical_binary_start <= 1024, "Binary info must be in first 1024 bytes of the binary")
     ASSERT( __embedded_block_end - __logical_binary_start <= 4096, "Embedded block must be in first 4096 bytes of the binary")
