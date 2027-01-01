@@ -1,0 +1,347 @@
+name: Build Firmware CI
+
+on:
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  # Decide which build flavours this run needs. Release tags (v*) ship Release
+  # firmware only; development builds and the manual bench run need both Debug
+  # and Release.
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      boards: ${{ steps.set.outputs.boards }}
+      flavours: ${{ steps.set.outputs.flavours }}
+      images: ${{ steps.set.outputs.images }}
+    steps:
+    - id: set
+      run: |
+        set -euo pipefail
+        boards='[
+          "auto_rp2040", "miolink", "miolink_pico", "pico", "pico_w", "pico2", "pico2_w",
+          "weact_studio_rp2040_2mb", "weact_studio_rp2040_16mb", "waveshare_rp2040_zero",
+          "waveshare_rp2040_plus_4mb"
+        ]'
+        boards=$(jq -c . <<< "$boards")
+        if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ]]; then
+          flavours='[{"type":"Release","name":"release"}]'
+        else
+          flavours='[{"type":"Debug","name":"debug"},{"type":"Release","name":"release"}]'
+        fi
+        images=$(jq -cn --argjson boards "$boards" --argjson flavours "$flavours" \
+          '[$boards[] as $board | $flavours[] | "MioLink-\($board)-\(.name).uf2"] | sort')
+        echo "boards=$boards" >> "$GITHUB_OUTPUT"
+        echo "flavours=$flavours" >> "$GITHUB_OUTPUT"
+        echo "images=$images" >> "$GITHUB_OUTPUT"
+
+  # Pinned to one exact version: clang-format output changes between releases, so a floating
+  # version would fail this check without any source change.
+  format-check:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Check formatting
+      working-directory: ./firmware
+      run: |
+        pipx install clang-format==19.1.7
+        find src boards \( -name '*.c' -o -name '*.h' \) -print0 | xargs -0 clang-format --dry-run -Werror --style=file
+
+  build:
+    needs: setup
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ${{ fromJSON(needs.setup.outputs.boards) }}
+        # type -> CMAKE_BUILD_TYPE; name -> lower-case flavour used both for
+        # the per-build-type build directory and the bench-style artifact
+        # filename (MioLink-<board>-<flavour>.uf2). The flavour set is chosen
+        # by the setup job: Release-only for tags, Debug+Release otherwise.
+        flavour: ${{ fromJSON(needs.setup.outputs.flavours) }}
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        fetch-depth: 0
+
+    - uses: carlosperate/arm-none-eabi-gcc-action@v1
+      with:
+        release: '14.2.Rel1'
+
+    - name: Configure CMake
+      working-directory: ./firmware
+      run: cmake -S . -B ./build-${{ matrix.flavour.name }} -DCMAKE_BUILD_TYPE=${{ matrix.flavour.type }} -DPICO_BOARD=${{ matrix.board }} -DMIOLINK_WARNINGS_AS_ERRORS=ON
+
+    - name: Build
+      working-directory: ./firmware
+      run: cmake --build ./build-${{ matrix.flavour.name }} --config ${{ matrix.flavour.type }}
+
+    - name: Rename binary
+      working-directory: ./firmware/build-${{ matrix.flavour.name }}
+      run: mv MioLink.uf2 MioLink-${{ matrix.board }}-${{ matrix.flavour.name }}.uf2
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v4
+      with:
+        if-no-files-found: error
+        name: MioLink-${{ matrix.board }}-${{ matrix.flavour.name }}
+        path: ./firmware/build-${{ matrix.flavour.name }}/MioLink-${{ matrix.board }}-${{ matrix.flavour.name }}.uf2
+
+  # The default Debug build is single-core, so the cross-core paths (GDB task on core 1 vs.
+  # UART/SWO tasks and ISRs on core 0) are otherwise only ever compiled with assertions off.
+  # Build the dual-core Debug configuration too so those paths stay checkable. Not a release
+  # artifact; kept off the tag builds.
+  build-debug-dual-core:
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        board: [auto_rp2040, pico2_w]
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        fetch-depth: 0
+
+    - uses: carlosperate/arm-none-eabi-gcc-action@v1
+      with:
+        release: '14.2.Rel1'
+
+    - name: Configure CMake (Debug, 2 cores)
+      working-directory: ./firmware
+      run: cmake -S . -B ./build-debug-smp-${{ matrix.board }} -DCMAKE_BUILD_TYPE=Debug -DPICO_BOARD=${{ matrix.board }} -DCONFIG_NUMBER_OF_CORES=2 -DMIOLINK_WARNINGS_AS_ERRORS=ON
+
+    - name: Build
+      working-directory: ./firmware
+      run: cmake --build ./build-debug-smp-${{ matrix.board }} --config Debug
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v4
+      with:
+        if-no-files-found: error
+        name: smp-check-${{ matrix.board }}-debug
+        path: ./firmware/build-debug-smp-${{ matrix.board }}/MioLink.uf2
+
+  # Hand the freshly built firmware to the MioLink_TestBench hardware bench.
+  # The bench downloads this run's artifacts by run_id (so it tests exactly
+  # what was built) and reports the result back on the commit below.
+  # Manual-only: the bench runs on self-hosted hardware and is triggered on
+  # demand via workflow_dispatch.
+  dispatch-tests:
+    needs: build
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    steps:
+    # Report on the pushed/dispatched commit; the bench reports its final
+    # state on the same SHA.
+    - name: Set pending bench status
+      env:
+        GH_TOKEN: ${{ secrets.MIOLINK_BENCH_TOKEN }}
+        SHA: ${{ github.sha }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        gh api "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" \
+            -f state=pending \
+            -f context=miolink-bench \
+            -f target_url="${RUN_URL}" \
+            -f description="HIL bench tests queued"
+
+    - name: Trigger MioLink_TestBench bench
+      id: dispatch
+      uses: peter-evans/repository-dispatch@v3
+      with:
+        token: ${{ secrets.MIOLINK_BENCH_TOKEN }}
+        repository: Misaka0x2730/MioLink_TestBench
+        event-type: miolink-build
+        client-payload: >-
+          {"run_id": "${{ github.run_id }}",
+           "sha": "${{ github.sha }}"}
+
+    - name: Mark failed dispatch
+      if: ${{ failure() && steps.dispatch.outcome == 'failure' }}
+      env:
+        GH_TOKEN: ${{ secrets.MIOLINK_BENCH_TOKEN }}
+        SHA: ${{ github.sha }}
+      run: |
+        gh api "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" \
+            -f state=error \
+            -f context=miolink-bench \
+            -f description="HIL dispatch failed"
+
+  # Only what landed on main: a PR would repoint the shared "development" tag at unmerged code,
+  # and two open PRs would overwrite each other. PR builds stay available as workflow artifacts.
+  publish-development:
+    needs: [setup, build, build-debug-dual-core, format-check]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # The job deletes and recreates one release, so runs of it must not overlap.
+    concurrency:
+      group: publish-development
+      cancel-in-progress: false
+    permissions:
+      contents: write
+
+    steps:
+    - name: Checkout license notices
+      uses: actions/checkout@v4
+      with:
+        sparse-checkout: |
+          LICENSE
+          THIRD_PARTY_NOTICES.md
+
+    # Development builds ship both Debug and Release firmware.
+    - name: Download artifacts
+      uses: actions/download-artifact@v4
+      with:
+        path: ./artifacts
+        pattern: MioLink-*
+        merge-multiple: true
+
+    # Bench artifacts are version-less (MioLink-<board>-<flavour>.uf2);
+    # restage them under a version-stamped name. Development builds are not
+    # tags, so the version is the short commit SHA.
+    - name: Rename artifacts for release
+      working-directory: ./artifacts
+      env:
+        EXPECTED_IMAGES: ${{ needs.setup.outputs.images }}
+        SHA: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        # Check the whole matrix before renaming files or touching a release.
+        actual=$(printf '%s\n' *.uf2 | jq -Rsc 'split("\n") | map(select(length > 0)) | sort')
+        if [[ "$actual" != "$EXPECTED_IMAGES" ]]; then
+          echo "::error::UF2 set differs from build matrix. Expected $EXPECTED_IMAGES, found $actual"
+          exit 1
+        fi
+        version="${SHA::7}"
+        for f in MioLink-*.uf2; do
+          name="${f#MioLink-}"
+          name="${name%.uf2}"
+          mv "$f" "MioLink_${version}_${name}.uf2"
+        done
+
+    - name: Publish development build
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        SHA: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        images=(./artifacts/*.uf2)
+        if (( ${#images[@]} == 0 )); then
+          echo "::error::No UF2 images found"
+          exit 1
+        fi
+        for asset in ./LICENSE ./THIRD_PARTY_NOTICES.md "${images[@]}"; do
+          if [[ ! -f "$asset" || ! -s "$asset" ]]; then
+            echo "::error::Missing or empty release input $asset"
+            exit 1
+          fi
+        done
+        # The matrix for an older push can finish after a newer release. Check inside the publish lock.
+        current=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')
+        if [[ "$current" != "$SHA" ]]; then
+          echo "Skipping stale development build $SHA. Current main is $current."
+          exit 0
+        fi
+        tag="development"
+        version="${SHA::7}"
+        gh release delete "$tag" --yes --cleanup-tag --repo "$GITHUB_REPOSITORY" || true
+        gh release create "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Development Build" \
+            --prerelease \
+            --latest=false \
+            --target "$SHA" \
+            --notes "Automated build from commit ${version}" \
+            ./artifacts/*.uf2 \
+            ./LICENSE \
+            ./THIRD_PARTY_NOTICES.md
+
+  publish-release:
+    needs: [setup, build, format-check]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - name: Checkout license notices
+      uses: actions/checkout@v4
+      with:
+        sparse-checkout: |
+          LICENSE
+          THIRD_PARTY_NOTICES.md
+
+    # Releases ship Release builds only.
+    - name: Download release artifacts
+      uses: actions/download-artifact@v4
+      with:
+        path: ./artifacts
+        pattern: MioLink-*-release
+        merge-multiple: true
+
+    # Bench artifacts are version-less (MioLink-<board>-release.uf2); restage
+    # them under the version-stamped release name using the tag.
+    - name: Rename artifacts for release
+      working-directory: ./artifacts
+      env:
+        EXPECTED_IMAGES: ${{ needs.setup.outputs.images }}
+        tag: ${{ github.ref_name }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        # Check the whole matrix before renaming files or touching a release.
+        actual=$(printf '%s\n' *.uf2 | jq -Rsc 'split("\n") | map(select(length > 0)) | sort')
+        if [[ "$actual" != "$EXPECTED_IMAGES" ]]; then
+          echo "::error::UF2 set differs from build matrix. Expected $EXPECTED_IMAGES, found $actual"
+          exit 1
+        fi
+        for f in MioLink-*-release.uf2; do
+          board="${f#MioLink-}"
+          board="${board%-release.uf2}"
+          mv "$f" "MioLink_${tag}_${board}.uf2"
+        done
+
+    - name: Create release
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        tag: ${{ github.ref_name }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        images=(./artifacts/*.uf2)
+        if (( ${#images[@]} == 0 )); then
+          echo "::error::No UF2 images found"
+          exit 1
+        fi
+        for asset in ./LICENSE ./THIRD_PARTY_NOTICES.md "${images[@]}"; do
+          if [[ ! -f "$asset" || ! -s "$asset" ]]; then
+            echo "::error::Missing or empty release input $asset"
+            exit 1
+          fi
+        done
+        # A release drafted in the web UI already owns the tag: attach the binaries to it instead of failing.
+        if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          gh release upload "$tag" ./artifacts/*.uf2 ./LICENSE ./THIRD_PARTY_NOTICES.md --repo "$GITHUB_REPOSITORY" --clobber
+        else
+          gh release create "$tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$tag" \
+              --generate-notes \
+              ./artifacts/*.uf2 \
+              ./LICENSE \
+              ./THIRD_PARTY_NOTICES.md
+        fi

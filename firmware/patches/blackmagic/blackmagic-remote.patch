@@ -1,0 +1,246 @@
+--- a/src/remote.c
++++ b/src/remote.c
+@@ -205,9 +205,9 @@
+ 
+ 	case REMOTE_TMS: { /* JT = TMS Sequence ============================ */
+ 		const size_t clock_cycles = hex_string_to_num(2, packet->data + 2);
+-		const uint32_t tms_states = hex_string_to_num(2, packet->data + 4);
+-
+-		if (packet->size < 4U)
++		const uint32_t tms_states = hex_string_to_num(8U, packet->data + 4);
++
++		if (packet->size < 5U || packet->size > 12U)
+ 			remote_respond(REMOTE_RESP_ERR, REMOTE_ERROR_WRONGLEN);
+ 		else {
+ 			jtag_proc.jtagtap_tms_seq(tms_states, clock_cycles);
+@@ -452,11 +452,11 @@
+ 	SET_IDLE_STATE(1);
+ }
+ 
+-static void remote_adiv5_respond(const void *const data, const size_t length)
+-{
+-	if (remote_dp.fault)
++static void remote_adiv5_respond(const adiv5_debug_port_s *const dp, const void *const data, const size_t length)
++{
++	if (dp->fault)
+ 		/* If the request didn't work and caused a fault, tell the host */
+-		remote_respond(REMOTE_RESP_ERR, REMOTE_ERROR_FAULT | ((uint16_t)remote_dp.fault << 8U));
++		remote_respond(REMOTE_RESP_ERR, REMOTE_ERROR_FAULT | ((uint16_t)dp->fault << 8U));
+ 	else {
+ 		/* Otherwise reply back with the data */
+ 		if (data)
+@@ -464,6 +464,27 @@
+ 		else
+ 			remote_respond(REMOTE_RESP_OK, 0);
+ 	}
++}
++
++/* Protocol v4 carries the address, but not the MEM-AP's large-address capability.
++ * Discover it on the selected AP, including when a previous access left TAR_HIGH nonzero. */
++static bool remote_prepare_mem_ap(adiv5_access_port_s *const ap, const target_addr64_t address, const uint32_t length)
++{
++	if (!length)
++		return true;
++	const uint32_t cfg = adiv5_ap_read(ap, ADIV5_AP_CFG);
++	if (ap->dp->fault) {
++		remote_adiv5_respond(ap->dp, NULL, 0U);
++		return false;
++	}
++	if (cfg & ADIV5_AP_CFG_LARGE_ADDRESS)
++		ap->flags |= ADIV5_AP_FLAGS_64BIT;
++	const uint64_t limit = (ap->flags & ADIV5_AP_FLAGS_64BIT) ? UINT64_MAX : UINT32_MAX;
++	if (address > limit || length - 1U > limit - address || address > UINT64_MAX - length) {
++		remote_respond(REMOTE_RESP_PARERR, 0U);
++		return false;
++	}
++	return true;
+ }
+ 
+ static void remote_packet_process_adiv5(gdb_packet_s *const packet)
+@@ -514,7 +535,7 @@
+ 	/* Set up the DP and a fake AP structure to perform the access with */
+ 	remote_dp.dev_index = hex_string_to_num(2, packet->data + 2);
+ 	remote_dp.fault = 0U;
+-	adiv5_access_port_s remote_ap;
++	adiv5_access_port_s remote_ap = {0};
+ 	remote_ap.apsel = hex_string_to_num(2, packet->data + 4);
+ 	remote_ap.dp = &remote_dp;
+ 
+@@ -526,7 +547,7 @@
+ 		const uint16_t addr = hex_string_to_num(4, packet->data + 6);
+ 		const uint32_t data =
+ 			adiv5_dp_read(&remote_dp, (addr & REMOTE_ADIV5_APnDP ? ADIV5_APnDP : 0U) | (addr & 0x00ffU));
+-		remote_adiv5_respond(&data, 4U);
++		remote_adiv5_respond(&remote_dp, &data, 4U);
+ 		break;
+ 	}
+ 	/* Raw access comands */
+@@ -537,7 +558,7 @@
+ 		/* Try to perform the access using the AP selection value as R/!W */
+ 		const uint32_t data = adiv5_dp_low_access(
+ 			&remote_dp, remote_ap.apsel, (addr & REMOTE_ADIV5_APnDP ? ADIV5_APnDP : 0U) | (addr & 0x00ffU), value);
+-		remote_adiv5_respond(&data, 4U);
++		remote_adiv5_respond(&remote_dp, &data, 4U);
+ 		break;
+ 	}
+ 	/* AP access commands */
+@@ -546,7 +567,7 @@
+ 		const uint16_t addr = hex_string_to_num(4, packet->data + 6);
+ 		const uint32_t data =
+ 			adiv5_ap_read(&remote_ap, (addr & REMOTE_ADIV5_APnDP ? ADIV5_APnDP : 0U) | (addr & 0x00ffU));
+-		remote_adiv5_respond(&data, 4U);
++		remote_adiv5_respond(&remote_dp, &data, 4U);
+ 		break;
+ 	}
+ 	case REMOTE_AP_WRITE: { /* AA = Write to AP register */
+@@ -554,7 +575,7 @@
+ 		const uint16_t addr = hex_string_to_num(4, packet->data + 6);
+ 		const uint32_t value = hex_string_to_num(8, packet->data + 10);
+ 		adiv5_ap_write(&remote_ap, (addr & REMOTE_ADIV5_APnDP ? ADIV5_APnDP : 0U) | (addr & 0x00ffU), value);
+-		remote_adiv5_respond(NULL, 0U);
++		remote_adiv5_respond(&remote_dp, NULL, 0U);
+ 		break;
+ 	}
+ 	/* Memory access commands */
+@@ -573,8 +594,10 @@
+ 		/* Get the aligned packet buffer to reuse for the data read */
+ 		void *data = gdb_packet_buffer();
+ 		/* Perform the read and send back the results */
++		if (!remote_prepare_mem_ap(&remote_ap, address, length))
++			break;
+ 		adiv5_mem_read(&remote_ap, data, address, length);
+-		remote_adiv5_respond(data, length);
++		remote_adiv5_respond(&remote_dp, data, length);
+ 		break;
+ 	}
+ 	case REMOTE_MEM_WRITE: { /* AM = Write to memory */
+@@ -601,8 +624,10 @@
+ 		/* And decode the data from the packet into it */
+ 		unhexify(data, packet->data + 40U, length);
+ 		/* Perform the write and report success/failures */
++		if (!remote_prepare_mem_ap(&remote_ap, address, length))
++			break;
+ 		adiv5_mem_write_aligned(&remote_ap, address, data, length, align);
+-		remote_adiv5_respond(NULL, 0);
++		remote_adiv5_respond(&remote_dp, NULL, 0);
+ 		break;
+ 	}
+ 
+@@ -631,9 +656,9 @@
+ 	dp.ap_write = adiv6_ap_reg_write;
+ 
+ 	/* Set up the DP and a fake AP structure to perform the access with */
+-	remote_dp.dev_index = hex_string_to_num(2, packet->data + 3);
+-	remote_dp.fault = 0U;
+-	adiv6_access_port_s remote_ap;
++	dp.dev_index = hex_string_to_num(2, packet->data + 3);
++	dp.fault = 0U;
++	adiv6_access_port_s remote_ap = {0};
+ 	remote_ap.ap_address = hex_string_to_num(16, packet->data + 5);
+ 	remote_ap.base.dp = &dp;
+ 
+@@ -644,7 +669,7 @@
+ 		/* Grab the AP address to read from and try to perform the access */
+ 		const uint16_t addr = hex_string_to_num(4, packet->data + 21);
+ 		const uint32_t data = adiv5_ap_read(&remote_ap.base, addr);
+-		remote_adiv5_respond(&data, 4U);
++		remote_adiv5_respond(&dp, &data, 4U);
+ 		break;
+ 	}
+ 	case REMOTE_AP_WRITE: { /* A6A = Write to APv2 register */
+@@ -652,7 +677,7 @@
+ 		const uint16_t addr = hex_string_to_num(4, packet->data + 21);
+ 		const uint32_t value = hex_string_to_num(8, packet->data + 25);
+ 		adiv5_ap_write(&remote_ap.base, addr, value);
+-		remote_adiv5_respond(NULL, 0U);
++		remote_adiv5_respond(&dp, NULL, 0U);
+ 		break;
+ 	}
+ 	/* Memory access commands */
+@@ -671,8 +696,10 @@
+ 		/* Get the aligned packet buffer to reuse for the data read */
+ 		void *data = gdb_packet_buffer();
+ 		/* Perform the read and send back the results */
++		if (!remote_prepare_mem_ap(&remote_ap.base, address, length))
++			break;
+ 		adiv5_mem_read(&remote_ap.base, data, address, length);
+-		remote_adiv5_respond(data, length);
++		remote_adiv5_respond(&dp, data, length);
+ 		break;
+ 	}
+ 	case REMOTE_MEM_WRITE: { /* AM = Write to memory */
+@@ -685,7 +712,7 @@
+ 		/* And how many bytes to read, validating it for buffer overflows */
+ 		const uint32_t length = hex_string_to_num(8, packet->data + 47U);
+ 		/* NB: Hex encoding on the request data halfs the available buffer capacity */
+-		if (length > (GDB_PACKET_BUFFER_SIZE - REMOTE_ADIV5_MEM_WRITE_LENGTH) >> 1U) {
++		if (length > (GDB_PACKET_BUFFER_SIZE - REMOTE_ADIV6_MEM_WRITE_LENGTH) >> 1U) {
+ 			remote_respond(REMOTE_RESP_PARERR, 0);
+ 			break;
+ 		}
+@@ -699,8 +726,10 @@
+ 		/* And decode the data from the packet into it */
+ 		unhexify(data, packet->data + 55U, length);
+ 		/* Perform the write and report success/failures */
++		if (!remote_prepare_mem_ap(&remote_ap.base, address, length))
++			break;
+ 		adiv5_mem_write_aligned(&remote_ap.base, address, data, length, align);
+-		remote_adiv5_respond(NULL, 0);
++		remote_adiv5_respond(&dp, NULL, 0);
+ 		break;
+ 	}
+ 
+@@ -934,6 +963,53 @@
+ 		remote_respond(REMOTE_RESP_ERR, REMOTE_ERROR_WRONGLEN);
+ 		return;
+ 	}
++	if (packet->data[0] == REMOTE_GEN_PACKET) {
++		if (packet->size < 2U) {
++			remote_respond(REMOTE_RESP_ERR, REMOTE_ERROR_WRONGLEN);
++			return;
++		}
++		const char command = packet->data[1];
++		if ((command == REMOTE_PWR_SET) || (command == REMOTE_NRST_SET) || (command == REMOTE_TARGET_CLK_OE)) {
++			if (packet->size != 3U) {
++				remote_respond(REMOTE_RESP_ERR, REMOTE_ERROR_WRONGLEN);
++				return;
++			}
++			if ((packet->data[2] != '0') && (packet->data[2] != '1')) {
++				remote_respond(REMOTE_RESP_ERR, REMOTE_ERROR_UNRECOGNISED);
++				return;
++			}
++		}
++		if (((command == REMOTE_NRST_SET) || (command == REMOTE_NRST_GET)) && (!platform_board_is_identified())) {
++			remote_respond(REMOTE_RESP_ERR, REMOTE_ERROR_FAULT);
++			return;
++		}
++		if (command == REMOTE_FREQ_SET) {
++			if (packet->size != 10U) {
++				remote_respond(REMOTE_RESP_ERR, REMOTE_ERROR_WRONGLEN);
++				return;
++			}
++			for (size_t i = 2U; i < packet->size; ++i) {
++				if (!is_hex(packet->data[i])) {
++					remote_respond(REMOTE_RESP_ERR, REMOTE_ERROR_UNRECOGNISED);
++					return;
++				}
++			}
++		}
++	}
++	/* BMDA and the local GDB server share the TAP. Detaching a live target here would emit GDB
++	 * notifications into a BMDA exchange. Drop only the inactive list, including last_target. */
++	if (((packet->data[0] == REMOTE_SWDP_PACKET) || (packet->data[0] == REMOTE_JTAG_PACKET)) &&
++		(packet->size >= 2U) && (packet->data[1] == REMOTE_INIT)) {
++		if (packet->size != 2U) {
++			remote_respond(REMOTE_RESP_ERR, REMOTE_ERROR_WRONGLEN);
++			return;
++		}
++		if ((cur_target != NULL) || (!platform_board_is_identified())) {
++			remote_respond(REMOTE_RESP_ERR, REMOTE_ERROR_FAULT);
++			return;
++		}
++		target_list_free();
++	}
+ 	switch (packet->data[0]) {
+ 	case REMOTE_SWDP_PACKET:
+ 		remote_packet_process_swd(packet);

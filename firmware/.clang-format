@@ -38,6 +38,8 @@ ContinuationIndentWidth: 4
 MaxEmptyLinesToKeep: 1
 KeepEmptyLinesAtTheStartOfBlocks: false
 FixNamespaceComments: true
+# The Pico SDK board scanner (cmake/generic_board.cmake) parses these line by line, so each must stay alone on its line.
+StatementMacros: ['pico_board_cmake_set', 'pico_board_cmake_set_default']
 IfMacros: ['TRY', 'CATCH']
 ForEachMacros: ['TRY_CATCH']
 #QualifierAlignment: Custom
@@ -59,4 +61,4 @@ ReflowComments: false
 SpacesBeforeTrailingComments: 1
 SortIncludes: false
 TabWidth: 4
-UseTab: AlignWithSpaces
+UseTab: Never

@@ -1,0 +1,106 @@
+--- a/src/target/jtag_scan.h
++++ b/src/target/jtag_scan.h
+@@ -44,7 +44,9 @@
+ 
+ extern jtag_dev_s jtag_devs[JTAG_MAX_DEVS];
+ extern uint32_t jtag_dev_count;
+-extern const uint8_t ones[8];
++/* Fill any representable pre/postscan field (uint8_t, up to 255 bits). */
++#define JTAG_FILL_BYTES ((UINT8_MAX + 7U) / 8U)
++extern const uint8_t ones[JTAG_FILL_BYTES];
+ 
+ bool jtag_discover(void);
+ 
+--- a/src/target/jtag_scan.c
++++ b/src/target/jtag_scan.c
+@@ -38,7 +38,12 @@
+ uint32_t jtag_dev_count = 0;
+ 
+ /* bucket of ones for don't care TDI */
+-const uint8_t ones[8] = {0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU};
++const uint8_t ones[JTAG_FILL_BYTES] = {
++	0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU,
++	0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU,
++	0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU,
++	0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU,
++};
+ 
+ static bool jtag_read_idcodes(void);
+ static void jtag_display_idcodes(void);
+@@ -120,12 +125,17 @@
+ 		return false;
+ 
+ 	/* Fill in the ir_postscan fields */
+-	uint8_t postscan = 0;
++	size_t postscan = 0;
+ 	for (size_t device = 0; device < jtag_dev_count; ++device) {
+ 		/* Traverse the device list from the back */
+ 		const size_t idx = (jtag_dev_count - 1U) - device;
+ 		/* Copy the current postscan value in and add this device's IR to it for the next lowest in the list  */
+-		jtag_devs[idx].ir_postscan = postscan;
++		if (postscan > UINT8_MAX) {
++			DEBUG_ERROR("jtag_scan: IR postscan too long\n");
++			jtag_dev_count = 0;
++			return false;
++		}
++		jtag_devs[idx].ir_postscan = (uint8_t)postscan;
+ 		postscan += jtag_devs[idx].ir_len;
+ 	}
+ 
+@@ -249,6 +259,11 @@
+ 
+ 	/* Try scanning out the IR for the device */
+ 	while (ir_len <= JTAG_MAX_IR_LEN) {
++		if (ir_quirks.ir_length > JTAG_MAX_IR_LEN) {
++			DEBUG_ERROR("jtag_scan: Unsupported IR length\n");
++			jtag_dev_count = 0;
++			return false;
++		}
+ 		/* Read the next IR bit */
+ 		const bool next_bit = jtag_proc.jtagtap_next(false, true);
+ 
+@@ -283,15 +298,21 @@
+ 			const uint8_t overrun = ir_quirks.ir_length ? 0U : 1U;
+ 			const uint8_t device_ir = ir_len - overrun;
+ 
++			if (device >= jtag_dev_count || prescan > UINT8_MAX) {
++				DEBUG_ERROR("jtag_scan: Unexpected IR or IR prescan too long\n");
++				jtag_dev_count = 0;
++				return false;
++			}
+ 			/* Set up the IR fields for the device and set up for the next */
+ 			jtag_devs[device].ir_len = device_ir;
+-			jtag_devs[device].ir_prescan = prescan;
++			jtag_devs[device].ir_prescan = (uint8_t)prescan;
+ 			jtag_devs[device].current_ir = UINT32_MAX;
+ 			prescan += device_ir;
+ 			++device;
+ 			ir_len = overrun;
+ 			/* Grab the device quirks for this new device, if any */
+-			ir_quirks = jtag_device_get_quirks(jtag_devs[device].jd_idcode);
++			ir_quirks = device < jtag_dev_count ? jtag_device_get_quirks(jtag_devs[device].jd_idcode)
++			                                    : (jtag_ir_quirks_s){0};
+ 
+ 			/* Check to see if we care about the value from the IR or not */
+ 			ir_ignore = ir_quirks.ir_length & 0x80U;
+@@ -300,8 +321,8 @@
+ 	}
+ 
+ 	/* Sanity check that we didn't get an over-long IR */
+-	if (ir_len > JTAG_MAX_IR_LEN) {
+-		DEBUG_ERROR("jtag_scan: Maximum IR length exceeded\n");
++	if (ir_len > JTAG_MAX_IR_LEN || device != jtag_dev_count) {
++		DEBUG_ERROR("jtag_scan: Invalid IR length or count\n");
+ 		jtag_dev_count = 0;
+ 		return false;
+ 	}
+@@ -322,6 +343,9 @@
+ 		/* Read back the known 0's, shift out 1's, expect reading 1 after the chain loops */
+ 		if (jtag_proc.jtagtap_next(false, true))
+ 			break;
++		/* The extra clock only checks for the terminating one. */
++		if (device == jtag_dev_count)
++			continue;
+ 		/* Configure the DR pre/post scan values */
+ 		jtag_devs[device].dr_prescan = device;
+ 		jtag_devs[device].dr_postscan = jtag_dev_count - device - 1U;
