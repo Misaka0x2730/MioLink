@@ -152,8 +152,8 @@ static volatile uint32_t s_usb_dropped_bytes = 0; /**< Raw SWO bytes truncated b
  * \brief Set when the raw SWO sink was refused by a full vendor IN FIFO; cleared when the next IN packet leaves.
  */
 static volatile bool s_usb_tx_stalled = false;
-static _Atomic(uint32_t) s_vendor_session = 0U; /**< Raw trace session published by the USB task. */
-static _Atomic(uint32_t) s_raw_rx_session = 0U; /**< Vendor session owning queued SWO bytes. */
+static _Atomic(uint32_t) s_vendor_session = 0U;    /**< Raw trace session published by the USB task. */
+static _Atomic(uint32_t) s_raw_rx_session = 0U;    /**< Vendor session owning queued SWO bytes. */
 static _Atomic(uint32_t) s_decode_rx_session = 0U; /**< CDC reader owning queued ITM bytes. */
 
 /**

@@ -1753,8 +1753,8 @@ void uart_bridge_rx_dma_process_buffers(uart_bridge_ctx_t *ctx)
             vTaskDelay(PLATFORM_MS_TO_TICKS(1));
             uart_bridge_ctx_lock(ctx);
 
-            if ((ctx->uart == NULL) || (ctx->configured_uart == NULL) ||
-                (ctx->rx_use_dma == false) || (ctx->session_seq != session_seq)) {
+            if ((ctx->uart == NULL) || (ctx->configured_uart == NULL) || (ctx->rx_use_dma == false) ||
+                (ctx->session_seq != session_seq)) {
                 break;
             }
         } else {

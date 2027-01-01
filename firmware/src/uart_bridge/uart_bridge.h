@@ -396,13 +396,13 @@ struct uart_bridge_ctx {
     int tx_dma_channel;      /**< TX DMA channel; \ref DMA_EX_CHANNEL_UNCLAIMED when TX disabled. */
 
     _Atomic(uart_inst_t *) configured_uart; /**< UART ready for I/O, NULL during unbind or setup. */
-    volatile bool rx_use_dma;            /**< Selected RX path: \c true = DMA, \c false = INT. */
-    bool rx_int_flush_pending;           /**< INT-mode RX burst ended while USB TX was stalled; flush on wake. */
-    uint32_t session_seq;                /**< Monotonic counter bumped on configure/deinit to detect ABA races. */
-    volatile bool rx_ongoing;            /**< Whether an RX session is currently active. */
-    volatile bool rx_dma_overrun_resync; /**< Set when DMA overwrites an unread RX slot; prompts tail resync. */
-    volatile uint32_t rx_int_buf_pos;    /**< INT-mode ring head into the flat RX pool; written by the UART ISR. */
-    volatile uint32_t rx_int_buf_tail;   /**< INT-mode ring tail; written by the owner task, read by the UART ISR. */
+    volatile bool rx_use_dma;               /**< Selected RX path: \c true = DMA, \c false = INT. */
+    bool rx_int_flush_pending;              /**< INT-mode RX burst ended while USB TX was stalled; flush on wake. */
+    uint32_t session_seq;                   /**< Monotonic counter bumped on configure/deinit to detect ABA races. */
+    volatile bool rx_ongoing;               /**< Whether an RX session is currently active. */
+    volatile bool rx_dma_overrun_resync;    /**< Set when DMA overwrites an unread RX slot; prompts tail resync. */
+    volatile uint32_t rx_int_buf_pos;       /**< INT-mode ring head into the flat RX pool; written by the UART ISR. */
+    volatile uint32_t rx_int_buf_tail;      /**< INT-mode ring tail; written by the owner task, read by the UART ISR. */
     volatile uint32_t rx_dma_buffer_full_mask; /**< One bit per RX slot: set when DMA filled it. */
     uint32_t rx_dma_current_buffer;            /**< Index of the buffer currently being filled by DMA. */
     uint32_t rx_dma_next_buffer_to_send;       /**< Index of the next slot to drain in the task. */

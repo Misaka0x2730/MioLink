@@ -258,7 +258,7 @@ static usb_sync_ctx_t s_usb_sync_ctx = {0};    /**< Sync-call context guarding \
 static volatile bool s_cdc_rx_pending = false; /**< Set on CDC 1 RX and refreshed on every read in \c usb_task. */
 /** CDC 1 output generation. Only usb_task advances it on close or USB reset. */
 static _Atomic(uint32_t) s_tx_session = 0U;
-static uint32_t s_uart_rx_session = 0U; /**< CDC reader owning the UART RX queue, updated by target_uart only. */
+static uint32_t s_uart_rx_session = 0U;      /**< CDC reader owning the UART RX queue, updated by target_uart only. */
 static volatile bool s_cdc_dtr_open = false; /**< Local RAM mirror of CDC 1 DTR for RAM-resident UART ISR. */
 /** Duration of the latest CDC SEND_BREAK request, including the indefinite sentinel. */
 static volatile uint16_t s_break_duration_ms = 0U;
